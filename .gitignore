@@ -1,0 +1,46 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets and local environment
+.env
+.env.*
+*.pem
+*.key
+secrets/
+*credentials*
+*_token*
+!*_token_*.py
+
+# Runtime state, evidence databases and logs
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+logs/
+runtime/
+tmp/
+*.tmp
+
+# Local extracted run worlds/artifacts
+run_world*.json
+world*.local.json
+*.local.json
+
+# Editor/OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
