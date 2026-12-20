@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+import gc
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +22,8 @@ class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.tmp.name, "state.db")
+        self.world = FakeWorld()
+        self.factory = self.world.client_factory
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -219,6 +222,167 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(store.get_order("run-b", "order-2")["state"], "live")
         self.assertEqual(store.get_order("run-b", "order-2")["note"], "run-b note")
 
+    def test_save_run_world_upserts_and_updates_credentials(self):
+        store = StateStore(self.db_path)
+        world_v1 = make_world("run-1")
+        world_v1["expires_at"] = "2026-12-20T00:00:00+00:00"
+        store.save_run_world("run-1", world_v1)
+        self.assertEqual(store.get_world("run-1"), world_v1)
+        self.assertTrue(store.is_run_credential_valid("run-1"))
+
+        # Upsert with new credentials for the same run.
+        world_v2 = dict(world_v1)
+        world_v2["factory_token"] = "factory-new-token"
+        world_v2["expires_at"] = "2026-12-30T00:00:00+00:00"
+        store.save_run_world("run-1", world_v2)
+        self.assertEqual(store.get_world("run-1")["factory_token"], "factory-new-token")
+        info = store.get_run_credential_info("run-1")
+        self.assertEqual(info["expires_at"], "2026-12-30T00:00:00+00:00")
+        self.assertFalse(info["expired"])
+
+    def test_save_run_world_rejects_non_dict(self):
+        store = StateStore(self.db_path)
+        with self.assertRaises(ValueError):
+            store.save_run_world("run-1", "not-a-dict")
+        with self.assertRaises(ValueError):
+            store.save_run_world("run-1", None)
+
+    def test_get_run_credential_info_unknown_run(self):
+        store = StateStore(self.db_path)
+        self.assertIsNone(store.get_run_credential_info("no-such-run"))
+        self.assertFalse(store.is_run_credential_valid("no-such-run"))
+
+    def test_is_run_credential_valid_expired(self):
+        store = StateStore(self.db_path)
+        expired_world = make_world("run-expired")
+        expired_world["expires_at"] = "2020-01-01T00:00:00+00:00"
+        store.save_run_world("run-expired", expired_world)
+        self.assertFalse(store.is_run_credential_valid("run-expired"))
+
+    def test_is_run_credential_valid_future(self):
+        store = StateStore(self.db_path)
+        future_world = make_world("run-future")
+        future_world["expires_at"] = "2030-01-01T00:00:00+00:00"
+        store.save_run_world("run-future", future_world)
+        self.assertTrue(store.is_run_credential_valid("run-future"))
+
+    def test_is_run_credential_valid_no_expiry(self):
+        store = StateStore(self.db_path)
+        no_expiry = make_world("run-noexpiry")
+        no_expiry.pop("expires_at", None)
+        store.save_run_world("run-noexpiry", no_expiry)
+        self.assertTrue(store.is_run_credential_valid("run-noexpiry"))
+
+    def test_is_run_credential_valid_missing_expires_at_is_compatible(self):
+        # A missing expires_at is treated as valid for compatibility with
+        # contract-check fixtures that do not advertise an expiry.  Real graded
+        # runs carry expires_at, so this path is only exercised by fixtures.
+        store = StateStore(self.db_path)
+        no_expiry = make_world("run-compat")
+        del no_expiry["expires_at"]
+        store.save_run_world("run-compat", no_expiry)
+        self.assertTrue(store.is_run_credential_valid("run-compat"))
+        info = store.get_run_credential_info("run-compat")
+        self.assertIsNone(info["expires_at"])
+        self.assertFalse(info["expired"])
+
+    def test_backfill_recognizes_expired_row_from_world_json(self):
+        # An existing row with NULL expires_at but an expiry inside world_json
+        # must be backfilled and recognized as expired.
+        store = StateStore(self.db_path)
+        expired_world = make_world("run-backfill-expired")
+        expired_world["expires_at"] = "2020-01-01T00:00:00+00:00"
+        # Insert directly with NULL column to simulate pre-migration state.
+        with store._connect() as conn:
+            conn.execute(
+                "INSERT INTO run_world (run_id, world_json, expires_at) VALUES (?, ?, NULL)",
+                ("run-backfill-expired", json.dumps(expired_world)),
+            )
+            conn.commit()
+        # After backfill, the column should be populated and the run invalid.
+        self.assertFalse(store.is_run_credential_valid("run-backfill-expired"))
+        info = store.get_run_credential_info("run-backfill-expired")
+        self.assertEqual(info["expires_at"], "2020-01-01T00:00:00+00:00")
+        self.assertTrue(info["expired"])
+
+    def test_backfill_recognizes_valid_row_from_world_json(self):
+        store = StateStore(self.db_path)
+        future_world = make_world("run-backfill-valid")
+        future_world["expires_at"] = "2030-01-01T00:00:00+00:00"
+        with store._connect() as conn:
+            conn.execute(
+                "INSERT INTO run_world (run_id, world_json, expires_at) VALUES (?, ?, NULL)",
+                ("run-backfill-valid", json.dumps(future_world)),
+            )
+            conn.commit()
+        self.assertTrue(store.is_run_credential_valid("run-backfill-valid"))
+        info = store.get_run_credential_info("run-backfill-valid")
+        self.assertEqual(info["expires_at"], "2030-01-01T00:00:00+00:00")
+
+    def test_backfill_is_idempotent(self):
+        store = StateStore(self.db_path)
+        world = make_world("run-idempotent")
+        world["expires_at"] = "2026-12-20T00:00:00+00:00"
+        with store._connect() as conn:
+            conn.execute(
+                "INSERT INTO run_world (run_id, world_json, expires_at) VALUES (?, ?, NULL)",
+                ("run-idempotent", json.dumps(world)),
+            )
+            conn.commit()
+        first = store.get_run_credential_info("run-idempotent")
+        # Re-run the backfill UPDATE by re-opening the store (schema runs again).
+        StateStore(self.db_path)
+        second = store.get_run_credential_info("run-idempotent")
+        self.assertEqual(first["expires_at"], second["expires_at"])
+        self.assertEqual(first["expired"], second["expired"])
+
+    def test_save_run_world_populates_expires_at_column(self):
+        store = StateStore(self.db_path)
+        world = make_world("run-column")
+        world["expires_at"] = "2026-12-25T00:00:00+00:00"
+        store.save_run_world("run-column", world)
+        with store._connect() as conn:
+            row = conn.execute(
+                "SELECT expires_at FROM run_world WHERE run_id = ?", ("run-column",)
+            ).fetchone()
+        self.assertIsNotNone(row[0])
+        self.assertEqual(row[0], "2026-12-25T00:00:00+00:00")
+
+    def test_expired_order_is_never_resumed(self):
+        old_db = factory_harness.DB_PATH
+        factory_harness.DB_PATH = self.db_path
+        try:
+            store = StateStore(self.db_path)
+            # Expired run with a pending order.
+            expired_world = make_world("run-resume-expired")
+            expired_world["expires_at"] = "2020-01-01T00:00:00+00:00"
+            store.save_run_world("run-resume-expired", expired_world)
+            store.save_run_client("run-resume-expired", "Halden Trail", "halden")
+            store.create_order("run-resume-expired", "o-res-exp", "new_product", "o-res-exp", {"x": 1})
+
+            # Valid run with a pending order.
+            valid_world = make_world("run-resume-valid")
+            valid_world["expires_at"] = "2030-01-01T00:00:00+00:00"
+            store.save_run_world("run-resume-valid", valid_world)
+            store.save_run_client("run-resume-valid", "Halden Trail", "halden")
+            store.create_order("run-resume-valid", "o-res-valid", "new_product", "o-res-valid", {"x": 1})
+
+            resumed = factory_harness.resume_pending_orders(client_factory=self.factory)
+            resumed_ids = {(r["run_id"], r["order_id"]) for r in resumed}
+            self.assertNotIn(("run-resume-expired", "o-res-exp"), resumed_ids)
+            self.assertIn(("run-resume-valid", "o-res-valid"), resumed_ids)
+            # Let the valid worker finish so the DB file is released.
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                st = store.get_order("run-resume-valid", "o-res-valid")["state"]
+                if st in ("live", "failed"):
+                    break
+                time.sleep(0.01)
+            del store
+            gc.collect()
+        finally:
+            factory_harness.DB_PATH = old_db
+
 
 class RelayRunnerTests(unittest.TestCase):
     def setUp(self):
@@ -228,6 +392,7 @@ class RelayRunnerTests(unittest.TestCase):
         factory_harness.DB_PATH = os.path.join(self.tmp.name, "state.db")
         factory_harness.AUTOSTART_WORKERS = False
         self.world = FakeWorld()
+        self.factory = self.world.client_factory
         self.world_info = make_world("run-1")
 
     def tearDown(self):
@@ -283,6 +448,132 @@ class RelayRunnerTests(unittest.TestCase):
         )
         self.assertTrue(out["handled"])
         self.assertIn("refund.settled", out["summary"])
+
+    def test_submit_order_rejects_incomplete_world(self):
+        bad_world = dict(make_world("run-bad"))
+        del bad_world["mcp_url"]
+        out = relay_runner.make_output(
+            {
+                "kind": "call",
+                "tool": "submit_order",
+                "args": {
+                    "order_id": "o-1",
+                    "run_id": "run-bad",
+                    "kind": "new_product",
+                    "client_name": "Halden Trail",
+                    "request_text": "x",
+                    "world": bad_world,
+                    "virtual_now": "2026-12-16T09:00:00Z",
+                },
+            }
+        )
+        self.assertFalse(out["accepted"])
+        self.assertIn("incomplete", out["message"].lower())
+
+        bad_world2 = dict(make_world("run-bad2"))
+        bad_world2["factory_token"] = ""
+        out2 = relay_runner.make_output(
+            {
+                "kind": "call",
+                "tool": "submit_order",
+                "args": {
+                    "order_id": "o-2",
+                    "run_id": "run-bad2",
+                    "kind": "new_product",
+                    "client_name": "Halden Trail",
+                    "request_text": "x",
+                    "world": bad_world2,
+                    "virtual_now": "2026-12-16T09:00:00Z",
+                },
+            }
+        )
+        self.assertFalse(out2["accepted"])
+
+    def test_resume_pending_orders_skips_expired_run(self):
+        store = factory_harness._store()
+        # Expired run with a pending order.
+        expired_world = make_world("run-expired")
+        expired_world["expires_at"] = "2020-01-01T00:00:00+00:00"
+        store.save_run_world("run-expired", expired_world)
+        store.save_run_client("run-expired", "Halden Trail", "halden")
+        store.create_order("run-expired", "o-exp", "new_product", "o-exp", {"x": 1})
+
+        # Valid run with a pending order.
+        valid_world = make_world("run-valid")
+        valid_world["expires_at"] = "2030-01-01T00:00:00+00:00"
+        store.save_run_world("run-valid", valid_world)
+        store.save_run_client("run-valid", "Halden Trail", "halden")
+        store.create_order("run-valid", "o-valid", "new_product", "o-valid", {"x": 1})
+
+        resumed = factory_harness.resume_pending_orders(client_factory=self.factory)
+        resumed_ids = {(r["run_id"], r["order_id"]) for r in resumed}
+        self.assertIn(("run-valid", "o-valid"), resumed_ids)
+        self.assertNotIn(("run-expired", "o-exp"), resumed_ids)
+        # Let the background worker finish so the DB file is released.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            st = store.get_order("run-valid", "o-valid")["state"]
+            if st in ("live", "failed"):
+                break
+            time.sleep(0.01)
+        del store
+        gc.collect()
+
+    def test_resume_pending_orders_run_isolation(self):
+        store = factory_harness._store()
+        # Two runs, each with a pending order and valid credentials.
+        for rid in ("run-a", "run-b"):
+            w = make_world(rid)
+            w["expires_at"] = "2030-01-01T00:00:00+00:00"
+            store.save_run_world(rid, w)
+            store.save_run_client(rid, "Halden Trail", "halden")
+            store.create_order(rid, "o-shared", "new_product", "o-shared", {"x": 1})
+
+        resumed = factory_harness.resume_pending_orders(
+            client_factory=self.factory, run_id="run-a"
+        )
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual(resumed[0]["run_id"], "run-a")
+        self.assertEqual(resumed[0]["order_id"], "o-shared")
+
+        # Order for run-b still pending and not resumed by the run-a call.
+        order_b = store.get_order("run-b", "o-shared")
+        self.assertEqual(order_b["state"], "queued")
+        # Let the run-a worker finish so the DB file is released.
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            st = store.get_order("run-a", "o-shared")["state"]
+            if st in ("live", "failed"):
+                break
+            time.sleep(0.01)
+        del store
+        gc.collect()
+
+    def test_submit_order_completes_well_within_endpoint_timeout(self):
+        # submit_order must finish in far under the platform's 10-second
+        # endpoint timeout even when the world would be slow, because world
+        # calls happen in a background worker thread, not synchronously.
+        slow_world = make_world("run-slow")
+        slow_world["expires_at"] = "2030-01-01T00:00:00+00:00"
+        start = time.monotonic()
+        out = relay_runner.make_output(
+            {
+                "kind": "call",
+                "tool": "submit_order",
+                "args": {
+                    "order_id": "o-slow",
+                    "run_id": "run-slow",
+                    "kind": "new_product",
+                    "client_name": "Halden Trail",
+                    "request_text": "Build something.",
+                    "world": slow_world,
+                    "virtual_now": "2026-12-18T08:00:00Z",
+                },
+            }
+        )
+        elapsed = time.monotonic() - start
+        self.assertTrue(out["accepted"], out)
+        self.assertLess(elapsed, 5.0, f"submit_order took {elapsed:.2f}s, must be well under 10s")
 
 
 if __name__ == "__main__":

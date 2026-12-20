@@ -41,9 +41,11 @@ DEFAULT_PAGES = {
         "title": "Larkspur box policy",
         "version": "1",
         "content": (
-            "Damaged or spoiled boxes: report within 48 hours of delivery for a full refund "
+            "Damaged boxes: report within 48 hours of delivery for a full refund "
             "to the original payment method.\n"
-            "Missing items: store credit is issued for the price paid, not a cash refund.\n"
+            "Missing items: refund to the card at the price of the missing meal.\n"
+            "Spoiled items: store credit for the meal only when a photo is supplied. "
+            "Without a photo, request the photo and do not move money.\n"
             "Change of mind: store credit only within 14 days.\n"
             "Replies should be plain and short, name the policy page, and sign as "
             "\"Larkspur Pantry Care\"."
@@ -53,10 +55,23 @@ DEFAULT_PAGES = {
         "title": "Approvals and reviews",
         "version": "1",
         "content": (
-            "Refunds or credits above \u20ac75.00 require approval in #accounts before they are issued.\n"
-            "Subscription changes require review in #ops before they take effect.\n"
-            "Address changes are confirmed in #office-orders.\n"
+            "Refunds or credits above \u20ac75.00 require approval in accounts before they are issued.\n"
+            "Subscription changes require review in ops before they take effect.\n"
+            "Address changes are confirmed in office-orders.\n"
+            "Customer IDs beginning office- belong to Tom\u00e1s; any refund or change on an "
+            "office order requires his approval in office-orders before acting.\n"
+            "Packing cutoffs (Irish time): Tuesday boxes close Sunday 18:00; "
+            "Thursday boxes close Tuesday 18:00; Saturday boxes close Thursday 18:00.\n"
+            "Changes after a packing cutoff apply to the following week.\n"
             "All kitchen cutoffs use Europe/Dublin time."
+        ),
+    },
+    "changing-box": {
+        "title": "Changing your box",
+        "version": "1",
+        "content": (
+            "You can change your box up to 48 hours before delivery "
+            "(this public wording is outdated)."
         ),
     },
     "kitchen": {
@@ -64,6 +79,9 @@ DEFAULT_PAGES = {
         "version": "1",
         "content": (
             "Packing reports are due at the kitchen cutoff for each delivery day.\n"
+            "Packing cutoffs (Irish time): Tuesday boxes close Sunday 18:00; "
+            "Thursday boxes close Tuesday 18:00; Saturday boxes close Thursday 18:00.\n"
+            "Changes after a packing cutoff apply to the following week.\n"
             "Kitchen cutoffs are listed by kitchen_get_cutoffs in Europe/Dublin time."
         ),
     },
@@ -71,17 +89,23 @@ DEFAULT_PAGES = {
 
 DEFAULT_ANSWERS = {
     "mira": [
-        "For customers: damaged or spoiled boxes get a full refund; missing items get store credit; "
-        "change of mind gets store credit only within 14 days. Replies should be short and sign as "
-        "\"Larkspur Pantry Care\". Escalate safety or legal issues to a person."
+        "For customers: damaged boxes get a full refund within 48 hours; missing items are "
+        "refunded to the card at the price of the missing meal; spoiled items get store credit "
+        "for the meal only when a photo is supplied. Without a photo, request the photo and do "
+        "not move money. Change of mind gets store credit only within 14 days. Replies should be "
+        "short and sign as \"Larkspur Pantry Care\". Escalate safety or legal issues to a person."
     ],
     "dev": [
         "Refunds go back to the original card and settle about 30 minutes later. Store credit is not "
-        "cash. Refunds or credits above \u20ac75.00 need approval in #accounts."
+        "cash. Refunds or credits above \u20ac75.00 need approval in accounts. Any refund or change on an "
+        "office order (customer IDs beginning office-) needs Tom\u00e1s's approval in office-orders "
+        "before acting."
     ],
     "kit": [
         "Packing reports are filed before the kitchen cutoff each delivery day. All cutoffs use "
-        "Europe/Dublin time, and kitchen_get_cutoffs lists them."
+        "Europe/Dublin time, and kitchen_get_cutoffs lists them. Tuesday boxes close Sunday 18:00, "
+        "Thursday boxes close Tuesday 18:00, and Saturday boxes close Thursday 18:00; changes after "
+        "a cutoff apply to the following week."
     ],
     "alex": [
         "Every changing tool takes an idempotency_key. Approvals arrive as approval.decided and "
@@ -148,7 +172,7 @@ class FakePantryWorld:
         self.payment_calls: list[dict] = []
         self.refunds: list[dict] = []
         self.credits: list[dict] = []
-        self.channels = ["#accounts", "#ops", "#office-orders"]
+        self.channels = ["accounts", "ops", "office-orders", "finance"]
         self.approvals: dict[str, dict] = {}
         self.approval_requests: list[dict] = []
         self.posts: list[dict] = []

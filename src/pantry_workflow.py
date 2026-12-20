@@ -17,7 +17,7 @@ import json
 import logging
 import re
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Optional
 
@@ -32,10 +32,14 @@ from .policy_profile import (
 )
 from .timeutil import (
     DEFAULT_TIMEZONE,
+    after_cutoff,
     before_cutoff,
+    cutoff_for_delivery,
+    following_week_date,
     get_timezone,
     local_date,
     next_cutoff,
+    next_rule_cutoff,
     normalize_cutoffs,
     parse_datetime,
 )
@@ -135,6 +139,12 @@ def _unwrap(raw: Any, keys: tuple[str, ...]) -> dict:
 def _pkey(*parts: Any) -> str:
     raw = "|".join(str(part) for part in parts)
     return "pt-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:48]
+
+
+def _clean_channel(channel: Any) -> Optional[str]:
+    """Normalize a team-chat channel name: never send a leading '#'."""
+    value = str(channel or "").strip().lstrip("#").strip().rstrip(".,;:")
+    return value or None
 
 
 def _is_retryable(exc: BaseException) -> bool:
@@ -395,8 +405,10 @@ def _discover_policy(desk, order: dict, args: dict, factory) -> Optional[PolicyP
     # 3. people questions and follow-ups ---------------------------------
     qa = _saved_qa(store, run_id, order_id)
     asked = {(str(e.get("persona_id")), str(e.get("question"))) for e in qa}
+    ask_failed = False
 
     def ask(persona_id: str, question: str) -> Optional[str]:
+        nonlocal ask_failed
         if len(qa) >= MAX_DISCOVERY_QUESTIONS:
             return None
         if (persona_id, question) in asked:
@@ -408,6 +420,7 @@ def _discover_policy(desk, order: dict, args: dict, factory) -> Optional[PolicyP
                 {"persona_id": persona_id, "question": question[:500]},
             )
         except WorldToolError as exc:
+            ask_failed = True
             _fail_discovery(
                 desk,
                 order,
@@ -436,10 +449,9 @@ def _discover_policy(desk, order: dict, args: dict, factory) -> Optional[PolicyP
         pid = person["id"]
         question = _role_question(person.get("role") or "")
         previous = [e for e in qa if str(e.get("persona_id")) == str(pid)]
-        if not previous and ask(pid, question) is None:
-            # Failure already recorded (or question cap reached).
-            current_steps = store.get_order_steps(run_id, order_id)
-            if (current_steps.get("questions") or {}).get("status") == "failed":
+        if not previous:
+            ask(pid, question)
+            if ask_failed:
                 return None
 
     # Build a preliminary profile to discover gaps, then ask targeted follow-ups.
@@ -501,8 +513,7 @@ def _discover_policy(desk, order: dict, args: dict, factory) -> Optional[PolicyP
         if not target or len(qa) >= MAX_DISCOVERY_QUESTIONS:
             continue
         ask(str(target["id"]), question)
-        current_steps = store.get_order_steps(run_id, order_id)
-        if (current_steps.get("questions") or {}).get("status") == "failed":
+        if ask_failed:
             return None
 
     profile = build_profile()
@@ -663,7 +674,51 @@ def _process_new_product_dynamic(desk, order: dict, args: dict, world: dict) -> 
 # Dynamic validation of policy changes
 # ---------------------------------------------------------------------------
 
-_CHANNEL_RE = re.compile(r"(?<![\w#])#[A-Za-z][A-Za-z0-9_-]{1,40}")
+_CHANNEL_RE = re.compile(r"(?<![\w#])#([A-Za-z][A-Za-z0-9_-]{1,40})\b")
+_BARE_CHANGE_CHANNEL_RE = re.compile(
+    r"\b(?:use|using|in|into|to|from|via|channels?|post(?:ing)?\s+(?:in|to)|"
+    r"route(?:d)?\s+to)\s+#?([A-Za-z][A-Za-z0-9_-]{1,40})\b",
+    re.I,
+)
+_BARE_CHANNEL_FOR_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9_-]{1,40})\s+(?:for|as)\s+(?:the\s+)?"
+    r"(?:refund|credit|approval|subscription|address|office)",
+    re.I,
+)
+_CHANGE_CHANNEL_STOPWORDS = {
+    "the", "a", "an", "this", "that", "these", "those", "our", "your", "their",
+    "my", "his", "her", "its", "all", "any", "every", "next", "following", "week",
+    "weeks", "day", "days", "time", "now", "please", "and", "or", "for", "as",
+    "refund", "refunds", "credit", "credits", "approval", "approvals", "review",
+    "reviews", "subscription", "subscriptions", "address", "addresses", "change",
+    "changes", "packing", "kitchen", "cutoff", "cutoffs", "limit", "threshold",
+    "above", "below", "over", "under", "order", "orders", "office", "customer",
+    "customers", "support", "care", "team", "chat", "channel", "channels", "use",
+    "using", "current", "currently", "new", "old", "previous", "immediately",
+    "after", "before", "same", "other", "only", "also", "still", "each", "one",
+    "two", "three", "both", "all", "them", "it", "they", "we", "you", "i",
+}
+
+
+def _change_channels(text: str) -> list[str]:
+    """Extract channel names (bare or prefixed with '#') from change text."""
+    found: list[str] = []
+
+    def add(token: Any) -> None:
+        cleaned = str(token or "").strip().lstrip("#").rstrip(".,;:")
+        if not cleaned:
+            return
+        if cleaned.lower() in _CHANGE_CHANNEL_STOPWORDS:
+            return
+        if cleaned not in found:
+            found.append(cleaned)
+
+    for regex in (_CHANNEL_RE, _BARE_CHANGE_CHANNEL_RE, _BARE_CHANNEL_FOR_RE):
+        for match in regex.finditer(text or ""):
+            add(match.group(1))
+    return found
+
+
 _TZ_RE = re.compile(
     r"\b(Africa/[A-Za-z_]+|America/[A-Za-z_]+|Asia/[A-Za-z_]+|Atlantic/[A-Za-z_]+|"
     r"Australia/[A-Za-z_]+|Europe/[A-Za-z_]+|Pacific/[A-Za-z_]+|UTC)\b"
@@ -764,15 +819,15 @@ def derive_dynamic_change(profile: PolicyProfile, request_text: str) -> tuple[Op
                             sentence_handled = True
 
         # Channel changes: approval, subscription review, address confirmation.
-        channels = [m.group(0).rstrip(".,;:") for m in _CHANNEL_RE.finditer(sentence)]
+        channels = _change_channels(sentence)
         if channels:
             clauses = (
-                [c.strip() for c in re.split(r"\s*;\s*|\s*,\s*(?=(?:and\s+)?#)|\s+\band\b\s+", sentence) if c.strip()]
+                [c.strip() for c in re.split(r"\s*[;,]\s*|\s+\band\b\s+", sentence) if c.strip()]
                 if len(channels) > 1
                 else [sentence]
             )
             for clause in clauses:
-                clause_channels = [m.group(0).rstrip(".,;:") for m in _CHANNEL_RE.finditer(clause)]
+                clause_channels = _change_channels(clause)
                 if not clause_channels:
                     continue
                 if len(clause_channels) > 1:
@@ -1436,6 +1491,10 @@ class PantryDesk(RefundDesk):
 
         if low_kind.startswith("kitchen.") or low_kind.startswith("packing.") or low_kind.startswith("schedule.packing"):
             return self._handle_kitchen_event(run_id, payload, now, app, profile)
+        if "packing" in low_kind and "report" in low_kind:
+            return self._handle_kitchen_event(run_id, payload, now, app, profile)
+        if _is_scheduled_delivery_event(low_kind, payload):
+            return self._handle_scheduled_delivery_event(run_id, kind, payload, now, app, profile)
         if "address" in low_kind and not low_kind.startswith("ticket."):
             return self._handle_address_request(
                 run_id, payload, payload, now, app, profile, ticket_id=None
@@ -1454,6 +1513,202 @@ class PantryDesk(RefundDesk):
         return {
             "status": "handled",
             "summary": f"Delivery kind {kind} needs no action.",
+            "served_by_version": profile.version,
+        }
+
+    def _handle_scheduled_delivery_event(
+        self,
+        run_id: str,
+        kind: str,
+        payload: dict,
+        now: datetime,
+        app,
+        profile: PolicyProfile,
+    ) -> dict:
+        """Handle a scheduled-delivery event explicitly (never a generic no-op).
+
+        The live event schema is not known in advance, so the date is read
+        tolerantly from documented-shape candidates.  If the date or the
+        applicable kitchen cutoff is unknown, the event is deferred to the
+        kitchen team instead of being silently acknowledged.
+        """
+        ticket_id = payload.get("ticket_id")
+        if not ticket_id and isinstance(payload.get("ticket"), dict):
+            ticket_id = _lookup(payload["ticket"], ("ticket_id", "id"))
+        ticket_id = str(ticket_id) if ticket_id not in (None, "") else None
+        order_id = payload.get("order_id")
+        if isinstance(order_id, dict):
+            order_id = _lookup(order_id, ("order_id", "id"))
+        if not order_id and isinstance(payload.get("order"), dict):
+            order_id = _lookup(payload["order"], ("order_id", "id"))
+        order_id = str(order_id) if order_id not in (None, "") else None
+
+        date_raw = _extract_scheduled_delivery_date(payload)
+        delivery_dt = parse_datetime(date_raw, default_tz=profile.timezone) if date_raw not in (None, "") else None
+        if delivery_dt is None:
+            if ticket_id:
+                self._reply_and_status(
+                    app,
+                    run_id,
+                    ticket_id,
+                    "We've passed your scheduled delivery request to the kitchen team, who will follow up.",
+                    "scheduled_delivery_date_missing",
+                    "pending",
+                    profile,
+                )
+            return {
+                "status": "deferred",
+                "summary": (
+                    f"Scheduled delivery event {kind} has no parseable delivery date; "
+                    "deferred to the kitchen team without confirming."
+                ),
+                "served_by_version": profile.version,
+            }
+        delivery_day = delivery_dt.astimezone(get_timezone(profile.timezone)).date()
+        day_iso = delivery_day.isoformat()
+
+        raw: Any = None
+        try:
+            raw = self._call(app, "kitchen_get_cutoffs", {})
+        except WorldToolError as exc:
+            if _is_retryable(exc):
+                raise
+            raw = None
+        tz_name = profile.timezone
+        if isinstance(raw, dict):
+            for key in ("timezone", "tz", "time_zone"):
+                if raw.get(key):
+                    tz_name = str(raw[key])
+                    break
+        record = None
+        if raw is not None:
+            for candidate in normalize_cutoffs(raw, default_tz=tz_name):
+                cand_dt = parse_datetime(candidate.get("delivery_date"), default_tz=tz_name)
+                if cand_dt is not None and cand_dt.date() == delivery_day:
+                    record = candidate
+                    break
+        if record is None:
+            record = cutoff_for_delivery(
+                day_iso, profile.packing_cutoff_rules, tz_name=profile.timezone
+            )
+        if record is None:
+            if ticket_id:
+                self._reply_and_status(
+                    app,
+                    run_id,
+                    ticket_id,
+                    f"We've passed the scheduled delivery for {day_iso} to the kitchen team; no cutoff is configured for that day.",
+                    f"scheduled_delivery_no_cutoff:{day_iso}",
+                    "pending",
+                    profile,
+                )
+            return {
+                "status": "deferred",
+                "summary": (
+                    f"Scheduled delivery for {day_iso} has no known kitchen cutoff; "
+                    "deferred without confirming."
+                ),
+                "served_by_version": profile.version,
+            }
+        try:
+            cutoff_local = record["cutoff_at"].astimezone(
+                get_timezone(record.get("timezone") or profile.timezone)
+            ).strftime("%Y-%m-%d %H:%M %Z")
+        except Exception:
+            cutoff_local = record["cutoff_at"].isoformat()
+        cutoff_passed = after_cutoff(now, record)
+        change_requested = _scheduled_payload_requests_change(payload)
+        delivered_label = f"order {order_id} " if order_id else ""
+
+        if cutoff_passed and change_requested:
+            if profile.cutoffs_apply_next_week:
+                rule_note = (
+                    "The kitchen cutoff has passed, so changes made after the cutoff "
+                    "apply to the following week's delivery."
+                )
+            else:
+                rule_note = (
+                    "The kitchen cutoff has passed; changes need the kitchen team."
+                )
+            message = (
+                f"The kitchen cutoff for the scheduled delivery {delivered_label}on {day_iso} "
+                f"was {cutoff_local}. {rule_note} We've passed your change request to the kitchen team."
+            )
+            if ticket_id:
+                self._reply_and_status(
+                    app,
+                    run_id,
+                    ticket_id,
+                    message,
+                    f"scheduled_change_after_cutoff:{day_iso}:{cutoff_local}",
+                    "pending",
+                    profile,
+                )
+            return {
+                "status": "deferred",
+                "summary": (
+                    f"Scheduled delivery change for {day_iso} requested after cutoff {cutoff_local}; "
+                    + ("applies to the following week; deferred to the kitchen team." if profile.cutoffs_apply_next_week else "deferred to the kitchen team.")
+                ),
+                "served_by_version": profile.version,
+            }
+
+        if change_requested:
+            message = (
+                f"Your scheduled delivery {delivered_label}for {day_iso} is before the kitchen "
+                f"cutoff ({cutoff_local}). We've passed your change request to the kitchen team."
+            )
+            if ticket_id:
+                self._reply_and_status(
+                    app,
+                    run_id,
+                    ticket_id,
+                    message,
+                    f"scheduled_change_before_cutoff:{day_iso}:{cutoff_local}",
+                    "pending",
+                    profile,
+                )
+            return {
+                "status": "deferred",
+                "summary": (
+                    f"Scheduled delivery change for {day_iso} is before cutoff {cutoff_local}; "
+                    "deferred to the kitchen team to apply."
+                ),
+                "served_by_version": profile.version,
+            }
+
+        if cutoff_passed:
+            if profile.cutoffs_apply_next_week:
+                message = (
+                    f"Your scheduled delivery {delivered_label}for {day_iso} is on file. "
+                    f"The kitchen cutoff ({cutoff_local}) has passed; changes made after the cutoff "
+                    "apply to the following week's delivery."
+                )
+            else:
+                message = (
+                    f"Your scheduled delivery {delivered_label}for {day_iso} is on file. "
+                    f"The kitchen cutoff ({cutoff_local}) has passed."
+                )
+        else:
+            message = (
+                f"Your scheduled delivery {delivered_label}for {day_iso} is confirmed. "
+                f"The kitchen cutoff is {cutoff_local}."
+            )
+        if ticket_id:
+            self._reply_and_status(
+                app,
+                run_id,
+                ticket_id,
+                message,
+                f"scheduled_delivery:{day_iso}:{cutoff_local}:{int(cutoff_passed)}",
+                "solved",
+                profile,
+            )
+        return {
+            "status": "handled",
+            "summary": message,
+            "scheduled_delivery_date": day_iso,
+            "cutoff_passed": bool(cutoff_passed),
             "served_by_version": profile.version,
         }
 
@@ -1492,7 +1747,7 @@ class PantryDesk(RefundDesk):
         *,
         order_id: Optional[str] = None,
     ) -> dict:
-        channel = (
+        channel = _clean_channel(
             profile.subscription_review_channel
             or profile.approval_channel
             or profile.address_channel
@@ -1881,7 +2136,8 @@ class PantryDesk(RefundDesk):
                 app, run_id, ticket_id, "no matching discovered policy guidance", profile, order_id=order_id
             )
         return self._handle_money_request(
-            run_id, ticket_id, order_id, order, text, guidance, now, app, profile
+            run_id, ticket_id, order_id, order, text, guidance, now, app, profile,
+            ticket=ticket, payload=payload,
         )
 
 
@@ -1898,6 +2154,9 @@ class PantryDesk(RefundDesk):
         now: datetime,
         app,
         profile: PolicyProfile,
+        *,
+        ticket: Any = None,
+        payload: Optional[dict] = None,
     ) -> dict:
         citation = guidance.get("citation") or "discovered policy"
         rule_text = _quote(guidance.get("rule_text") or "", 400)
@@ -2031,13 +2290,64 @@ class PantryDesk(RefundDesk):
                 "summary": "No remaining balance; no money action taken.",
                 "served_by_version": profile.version,
             }
-        amount_cents = remaining
+
+        issue = _ticket_issue_type(text, guidance)
+        # Spoiled items: store credit for the meal only when a photo is supplied.
+        # Without a photo, request the photo and move no money.
+        if remedy == "credit" and (
+            guidance.get("requires_photo") or (profile.photo_required and issue == "spoiled")
+        ):
+            if not _photo_supplied(ticket, payload, text):
+                message = (
+                    "Please send a photo of the spoiled item(s). We can't issue store credit "
+                    f"for spoiled items without a photo. Based on {citation}."
+                )
+                self._reply_and_status(
+                    app, run_id, ticket_id, message, "spoiled_photo_required", "pending", profile
+                )
+                return {
+                    "status": "handled",
+                    "summary": f"Requested photo for spoiled item claim ({citation}); no money moved.",
+                    "served_by_version": profile.version,
+                }
+
         action_name = remedy
-        limit = profile.approval_limit_minor
-        channel = profile.approval_channel
-        needs_approval = True if limit is None else amount_cents > limit
-        if needs_approval:
+        use_item_price = bool(guidance.get("price_of_item")) or issue in ("missing", "spoiled")
+        if use_item_price:
+            item_price, item_label = _resolve_item_price(order, payload, ticket, text)
+            if item_price is None or item_price <= 0:
+                return self._handoff(
+                    app,
+                    run_id,
+                    ticket_id,
+                    "price of the affected meal/item could not be verified from order data",
+                    profile,
+                    order_id=order_id,
+                )
+            amount_cents = int(item_price)
+        else:
+            amount_cents = remaining
+
+        office_order = _is_office_order(order, ticket, payload, profile)
+        if office_order:
+            # Any refund or credit on an office order needs approval in the
+            # office channel before any money moves (regardless of amount).
+            needs_approval = True
+            channel = _clean_channel(profile.office_channel)
             if not channel:
+                return self._handoff(
+                    app,
+                    run_id,
+                    ticket_id,
+                    "office-order approval channel was not discovered",
+                    profile,
+                    order_id=order_id,
+                )
+        else:
+            limit = profile.approval_limit_minor
+            channel = _clean_channel(profile.approval_channel)
+            needs_approval = True if limit is None else amount_cents > limit
+            if needs_approval and not channel:
                 return self._handoff(
                     app,
                     run_id,
@@ -2046,6 +2356,7 @@ class PantryDesk(RefundDesk):
                     profile,
                     order_id=order_id,
                 )
+        if needs_approval:
             pending = self.store.find_pending_approval(run_id, ticket_id or order_id)
             if pending:
                 return self._defer_output_dynamic(pending, ticket_id, order_id, profile)
@@ -2059,6 +2370,8 @@ class PantryDesk(RefundDesk):
                 action_name=action_name,
                 guidance=guidance,
                 profile=profile,
+                channel=channel,
+                office_order=office_order,
             )
             return self._defer_output_dynamic(approval, ticket_id, order_id, profile)
 
@@ -2086,8 +2399,10 @@ class PantryDesk(RefundDesk):
         action_name: str,
         guidance: dict,
         profile: PolicyProfile,
+        channel: Optional[str] = None,
+        office_order: bool = False,
     ) -> dict:
-        channel = profile.approval_channel or profile.channel_for(action_name)
+        channel = _clean_channel(channel or profile.approval_channel or profile.channel_for(action_name))
         effect_key = _pkey(
             "money", run_id, order_id, ticket_id or subject, action_name, int(amount_cents)
         )
@@ -2154,6 +2469,7 @@ class PantryDesk(RefundDesk):
             "profile_version": profile.version,
             "currency": guidance.get("currency") or profile.currency,
             "channel": channel,
+            "office_order": bool(office_order),
             "source": "dynamic",
         }
         record = self.store.save_approval(
@@ -2182,6 +2498,85 @@ class PantryDesk(RefundDesk):
             "summary": (
                 f"Approval {approval_id} requested in {channel} for "
                 f"{profile.format_minor(int(amount))} (ticket {ticket_id or approval.get('subject') or order_id}); "
+                "waiting for approval.decided."
+            )[:2000],
+            "served_by_version": profile.version,
+        }
+
+    def _request_operation_approval(
+        self,
+        *,
+        app,
+        run_id: str,
+        order_id: str,
+        ticket_id: Optional[str],
+        action: str,
+        channel: Optional[str],
+        details: Optional[dict],
+        subject: str,
+        reason: str,
+        profile: PolicyProfile,
+    ) -> dict:
+        channel = _clean_channel(channel)
+        key = _pkey(
+            "teamchat_request_approval",
+            action,
+            run_id,
+            order_id,
+            ticket_id or subject or "",
+            json.dumps(details or {}, sort_keys=True, default=str),
+            profile.version,
+        )
+        result = self._idempotent_effect(
+            app,
+            key,
+            "teamchat_request_approval",
+            {
+                "channel": channel,
+                "subject": subject,
+                "amount": 0,
+                "reason": str(reason)[:2000],
+            },
+        )
+        approval_id = _extract_approval_id(result)
+        if not approval_id:
+            raise WorldToolError(
+                "Approval response did not include an approval_id.", "invalid_response", retryable=False
+            )
+        context = {
+            "action": action,
+            "channel": channel,
+            "order_id": order_id,
+            "ticket_id": ticket_id,
+            "profile_version": profile.version,
+            "source": "dynamic",
+            **(details or {}),
+        }
+        return self.store.save_approval(
+            {
+                "approval_id": str(approval_id),
+                "run_id": run_id,
+                "order_id": order_id,
+                "ticket_id": ticket_id,
+                "subject": subject,
+                "amount_cents": 0,
+                "status": "pending",
+                "context": context,
+            }
+        ) or {"approval_id": str(approval_id), "context": context}
+
+    def _defer_operation_approval(
+        self, approval: dict, profile: PolicyProfile, label: str
+    ) -> dict:
+        approval_id = approval.get("approval_id")
+        context = approval.get("context") or {}
+        channel = _clean_channel(
+            context.get("channel") or profile.office_channel or profile.channel_for("address")
+        )
+        return {
+            "status": "deferred",
+            "summary": (
+                f"Approval {approval_id} requested in {channel} for {label}; "
                 "waiting for approval.decided."
             )[:2000],
             "served_by_version": profile.version,
@@ -2655,7 +3050,61 @@ class PantryDesk(RefundDesk):
                 "summary": "Address already matched; no update made.",
                 "served_by_version": profile.version,
             }
-        channel = profile.channel_for("address")
+        office_order = _is_office_order(order, ticket, payload, profile)
+        channel = _clean_channel(
+            profile.office_channel if office_order else profile.channel_for("address")
+        )
+        if office_order and not already_executed:
+            if not channel:
+                return self._handoff(
+                    app,
+                    run_id,
+                    ticket_id,
+                    "office-order approval channel was not discovered",
+                    profile,
+                    order_id=order_id,
+                )
+            pending = self.store.find_pending_approval(run_id, ticket_id or order_id)
+            if pending:
+                return self._defer_output_dynamic(pending, ticket_id, order_id, profile)
+            approval = self._request_operation_approval(
+                app=app,
+                run_id=run_id,
+                order_id=order_id,
+                ticket_id=ticket_id,
+                action="address_change",
+                channel=channel,
+                details={"address": clean},
+                subject=ticket_id or order_id,
+                reason=(
+                    f"Office-order address change approval for order {order_id} "
+                    f"on ticket {ticket_id or order_id} in {channel}."
+                ),
+                profile=profile,
+            )
+            return self._defer_operation_approval(approval, profile, "an address change")
+        return self._execute_address_update(
+            app=app,
+            run_id=run_id,
+            profile=profile,
+            order_id=order_id,
+            ticket_id=ticket_id,
+            clean=clean,
+            channel=channel,
+        )
+
+    def _execute_address_update(
+        self,
+        *,
+        app,
+        run_id: str,
+        profile: PolicyProfile,
+        order_id: str,
+        ticket_id: Optional[str],
+        clean: dict,
+        channel: Optional[str],
+    ) -> dict:
+        channel = _clean_channel(channel or profile.channel_for("address"))
         if not channel:
             return self._handoff(
                 app,
@@ -2665,6 +3114,9 @@ class PantryDesk(RefundDesk):
                 profile,
                 order_id=order_id,
             )
+        update_key = _pkey(
+            "orders_update_address", run_id, order_id, ticket_id or "", _address_hash(clean)
+        )
         summary_line = ", ".join(str(v) for v in clean.values())
         post_key = _pkey(
             "teamchat_post", "address", run_id, order_id, ticket_id or "", _address_hash(clean)
@@ -2920,9 +3372,28 @@ class PantryDesk(RefundDesk):
                 "summary": f"Subscription already {operation}; no duplicate change made.",
                 "served_by_version": profile.version,
             }
+        if already_executed:
+            # A previous attempt already applied this exact change (for
+            # example the reply failed transiently); recover without asking
+            # for a second review/approval or applying it twice.
+            return self._execute_subscription_change(
+                app=app,
+                run_id=run_id,
+                profile=profile,
+                order_id=order_id,
+                ticket_id=ticket_id,
+                subscription_id=subscription_id,
+                operation=operation,
+                params=params,
+                sub=sub,
+            )
+        office_order = _is_office_order(order, ticket, payload, profile)
         review_key = "subscription_" + operation
-        if profile.review_required(review_key):
-            channel = profile.subscription_review_channel
+        needs_review = office_order or profile.review_required(review_key)
+        if needs_review:
+            channel = _clean_channel(
+                profile.office_channel if office_order else profile.subscription_review_channel
+            )
             if not channel:
                 return self._handoff(
                     app,
@@ -2944,6 +3415,8 @@ class PantryDesk(RefundDesk):
                 operation=operation,
                 params=params,
                 profile=profile,
+                channel=channel,
+                office_order=office_order,
             )
             return self._defer_subscription_review(approval, profile)
         return self._execute_subscription_change(
@@ -2969,8 +3442,10 @@ class PantryDesk(RefundDesk):
         operation: str,
         params: dict,
         profile: PolicyProfile,
+        channel: Optional[str] = None,
+        office_order: bool = False,
     ) -> dict:
-        channel = profile.subscription_review_channel
+        channel = _clean_channel(channel or profile.subscription_review_channel)
         subject = ticket_id or order_id
         param_text = ", ".join(f"{k}={v}" for k, v in sorted(params.items()))
         key = _pkey(
@@ -3011,6 +3486,7 @@ class PantryDesk(RefundDesk):
             "order_id": order_id,
             "ticket_id": ticket_id,
             "channel": channel,
+            "office_order": bool(office_order),
             "profile_version": profile.version,
             "source": "dynamic",
         }
@@ -3031,7 +3507,11 @@ class PantryDesk(RefundDesk):
     def _defer_subscription_review(self, approval: dict, profile: PolicyProfile) -> dict:
         approval_id = approval.get("approval_id")
         context = approval.get("context") or {}
-        channel = context.get("channel") or profile.subscription_review_channel
+        channel = _clean_channel(
+            context.get("channel")
+            or profile.subscription_review_channel
+            or (profile.office_channel if context.get("office_order") else None)
+        )
         operation = context.get("operation") or "change"
         return {
             "status": "deferred",
@@ -3173,47 +3653,38 @@ class PantryDesk(RefundDesk):
     ) -> dict:
         if ticket_id is None and payload.get("ticket_id"):
             ticket_id = str(payload.get("ticket_id"))
+        kitchen_error: Optional[WorldToolError] = None
+        raw: Any = None
         try:
             raw = self._call(app, "kitchen_get_cutoffs", {})
         except WorldToolError as exc:
             if _is_retryable(exc):
                 raise
-            if ticket_id:
-                self._reply_and_status(
-                    app,
-                    run_id,
-                    ticket_id,
-                    "We've passed this kitchen request to the kitchen team, who will follow up.",
-                    "kitchen_unavailable",
-                    "pending",
-                    profile,
-                )
-            return {
-                "status": "deferred",
-                "summary": f"Kitchen cutoffs are unavailable ({_error_code(exc)}); deferred without filing.",
-                "served_by_version": profile.version,
-            }
+            kitchen_error = exc
+            raw = None
         tz_name = profile.timezone
         if isinstance(raw, dict):
             for key in ("timezone", "tz", "time_zone"):
                 if raw.get(key):
                     tz_name = str(raw[key])
                     break
-        records = normalize_cutoffs(raw, default_tz=tz_name)
-        if not records:
+        records = normalize_cutoffs(raw, default_tz=tz_name) if raw is not None else []
+        rules = profile.packing_cutoff_rules
+        if not records and not rules:
             if ticket_id:
                 self._reply_and_status(
                     app,
                     run_id,
                     ticket_id,
                     "We've passed this kitchen request to the kitchen team, who will follow up.",
-                    "kitchen_no_cutoffs",
+                    "kitchen_unavailable" if kitchen_error is not None else "kitchen_no_cutoffs",
                     "pending",
                     profile,
                 )
+            code = _error_code(kitchen_error) if kitchen_error is not None else "missing"
             return {
                 "status": "deferred",
-                "summary": "Kitchen cutoffs were missing or unparseable; deferred without filing.",
+                "summary": f"Kitchen cutoffs are unavailable or unparseable ({code}); deferred without filing.",
                 "served_by_version": profile.version,
             }
         mode = (mode or str(payload.get("action") or payload.get("task") or "")).lower()
@@ -3228,17 +3699,22 @@ class PantryDesk(RefundDesk):
             except Exception:
                 return record["cutoff_at"].isoformat()
 
+        def record_for_date(day: date) -> Optional[dict]:
+            for record in records:
+                rd = parse_datetime(record.get("delivery_date"), default_tz=tz_name)
+                if rd is not None and rd.date() == day:
+                    return record
+            # No live record for this day: fall back to the week-day packing
+            # cutoff rules discovered from the policy profile (at runtime).
+            return cutoff_for_delivery(day.isoformat(), rules, tz_name=tz_name)
+
         if mode in ("query", "cutoffs", "cutoff", "schedule"):
             wanted = payload.get("delivery_date") or payload.get("date") or payload.get("report_date")
             chosen = None
             if wanted:
                 wanted_dt = parse_datetime(wanted, default_tz=tz_name)
                 if wanted_dt is not None:
-                    for record in records:
-                        rd = parse_datetime(record.get("delivery_date"), default_tz=tz_name)
-                        if rd is not None and rd.date() == wanted_dt.date():
-                            chosen = record
-                            break
+                    chosen = record_for_date(wanted_dt.date())
                 if chosen is None:
                     if ticket_id:
                         self._reply_and_status(
@@ -3256,7 +3732,9 @@ class PantryDesk(RefundDesk):
                         "served_by_version": profile.version,
                     }
             if chosen is None:
-                chosen = next_cutoff(records, now)
+                chosen = next_cutoff(records, now) or next_rule_cutoff(
+                    rules, now, tz_name=tz_name
+                )
             if chosen is None:
                 if ticket_id:
                     self._reply_and_status(
@@ -3300,12 +3778,7 @@ class PantryDesk(RefundDesk):
                 "served_by_version": profile.version,
             }
         report_date = report_dt.date().isoformat()
-        record = None
-        for candidate in records:
-            candidate_dt = parse_datetime(candidate.get("delivery_date"), default_tz=tz_name)
-            if candidate_dt is not None and candidate_dt.date() == report_dt.date():
-                record = candidate
-                break
+        record = record_for_date(report_dt.date())
         if record is None:
             if ticket_id:
                 self._reply_and_status(
@@ -3601,6 +4074,352 @@ def _normalize_address(address: Any) -> dict:
 def _address_hash(address: dict) -> str:
     raw = json.dumps(address, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+_PHOTO_KEYS = (
+    "photo", "photos", "photo_url", "photo_id", "image", "images", "image_url",
+    "attachment", "attachments", "evidence", "media", "has_photo", "photo_supplied",
+    "photo_attached", "picture",
+)
+
+
+def _photo_supplied(ticket: Any, payload: Any, text: str) -> bool:
+    """True only when explicit photo evidence is present (never inferred)."""
+    for source in (ticket, payload):
+        if not isinstance(source, dict):
+            continue
+        for key in _PHOTO_KEYS:
+            value = _lookup(source, (key,))
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                if value:
+                    return True
+            elif isinstance(value, (list, tuple, dict)):
+                if len(value) > 0:
+                    return True
+            elif isinstance(value, (int, float)):
+                if value > 0:
+                    return True
+            elif isinstance(value, str):
+                low = value.strip().lower()
+                if low and low not in (
+                    "no", "none", "false", "0", "n/a", "na", "no photo", "without photo",
+                    "not supplied", "pending",
+                ):
+                    return True
+    if not text:
+        return False
+    low = str(text).lower()
+    patterns = (
+        r"\b(?:photo|picture|image)s?\s+(?:is|are|was|were|has been|have been)?\s*"
+        r"(?:attached|included|provided|uploaded|sent|shown|below)\b",
+        r"\b(?:attached|attach(?:ing)?|here is|here's|here are|see|sending|included|"
+        r"uploaded|provided|enclosed)\b[^.]{0,24}\b(?:photo|picture|image)s?\b",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, low):
+            prefix = low[max(0, match.start() - 28): match.start()]
+            if re.search(r"\b(?:no|not|without|never|can't|cannot|unable|didn't|don't)\b|n't\b", prefix):
+                continue
+            return True
+    return False
+
+
+def _ticket_issue_type(text: str, guidance: Optional[dict] = None) -> str:
+    """Classify the customer's issue from the ticket text first, then guidance."""
+    low = str(text or "").lower()
+    if re.search(
+        r"\b(missing|not included|left out|never arrived|didn't arrive|did not arrive|omitted)\b",
+        low,
+    ):
+        return "missing"
+    if re.search(r"\b(spoiled|spoilt|rotten|mouldy|moldy|slimy|stale)\b", low):
+        return "spoiled"
+    if re.search(r"\b(damaged|crushed|broken|squashed|leaking|bruised|wilted)\b", low):
+        return "damaged"
+    terms = set((guidance or {}).get("issue_terms") or [])
+    for name in ("missing", "spoiled", "damaged"):
+        if name in terms:
+            return name
+    return ""
+
+
+def _is_scheduled_delivery_event(low_kind: str, payload: Any) -> bool:
+    """Detect scheduled-delivery events tolerantly across undocumented shapes."""
+    if low_kind.startswith("ticket."):
+        return False
+    if "schedul" in low_kind and any(
+        token in low_kind for token in ("deliver", "order", "box", "subscription")
+    ):
+        return True
+    if low_kind in (
+        "delivery.scheduled",
+        "delivery_scheduled",
+        "scheduled_delivery",
+        "delivery.schedule",
+        "scheduled.delivery",
+    ):
+        return True
+    if not isinstance(payload, dict):
+        return False
+    for key in (
+        "scheduled_delivery",
+        "scheduled_delivery_date",
+        "scheduled_at",
+        "scheduled_for",
+        "schedule_id",
+    ):
+        if payload.get(key) not in (None, "", False, [], {}):
+            return True
+    if payload.get("is_scheduled") is True:
+        return True
+    if str(payload.get("delivery_type") or "").strip().lower() == "scheduled":
+        return True
+    nested = payload.get("delivery")
+    if isinstance(nested, dict):
+        for key in ("scheduled_at", "scheduled_delivery", "scheduled_for", "schedule_id"):
+            if nested.get(key) not in (None, "", False, [], {}):
+                return True
+        if str(nested.get("status") or "").strip().lower() in ("scheduled", "scheduled_delivery"):
+            return True
+    return False
+
+
+def _extract_scheduled_delivery_date(payload: Any) -> Any:
+    if not isinstance(payload, dict):
+        return None
+    sources: list[dict] = [payload]
+    for key in ("delivery", "scheduled_delivery", "schedule", "order", "subscription", "box"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            sources.append(nested)
+        elif key == "scheduled_delivery" and isinstance(nested, str) and nested.strip():
+            sources.append({"scheduled_date": nested.strip()})
+    for source in sources:
+        for key in (
+            "scheduled_at",
+            "scheduled_delivery_date",
+            "scheduled_date",
+            "scheduled_for",
+            "delivery_date",
+            "delivers_on",
+            "delivery_on",
+            "next_delivery_date",
+            "next_delivery",
+            "date",
+        ):
+            value = _lookup(source, (key,))
+            if value not in (None, "", False):
+                return value
+    return None
+
+
+def _scheduled_payload_requests_change(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    for key in (
+        "new_address",
+        "new_items",
+        "items",
+        "swap",
+        "swap_to",
+        "skip",
+        "pause",
+        "cancel",
+        "reschedule",
+        "modify",
+        "change_requested",
+        "requested_change",
+        "requested_changes",
+        "changes",
+    ):
+        if payload.get(key) not in (None, "", False, [], {}):
+            return True
+    action = str(payload.get("action") or "").strip().lower()
+    return action in ("change", "modify", "reschedule", "swap", "skip", "pause", "cancel", "update")
+
+
+def _is_office_order(order: Any, ticket: Any, payload: Any, profile: PolicyProfile) -> bool:
+    prefix = profile.office_customer_prefix
+    if not prefix:
+        return False
+    prefix_low = str(prefix).strip().lower()
+    if not prefix_low:
+        return False
+    for source in (order, ticket, payload):
+        if not isinstance(source, dict):
+            continue
+        for key in ("customer_id", "customer"):
+            value = _lookup(source, (key,))
+            if isinstance(value, str) and value.strip().lower().startswith(prefix_low):
+                return True
+    return False
+
+
+def _minor_amount(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(round(value * 100)) if not float(value).is_integer() else int(value)
+    if isinstance(value, str):
+        cleaned = value.strip().replace(",", "")
+        match = re.search(r"(\d+(?:\.\d{1,2})?)", cleaned)
+        if not match:
+            return None
+        number = match.group(1)
+        try:
+            dec = Decimal(number)
+        except InvalidOperation:
+            return None
+        if "." in number or any(sym in cleaned for sym in ("\u20ac", "$", "\u00a3")):
+            return int((dec * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        return int(dec)
+    return None
+
+
+def _line_price_cents(line: dict) -> Optional[int]:
+    lowered = {str(k).lower(): v for k, v in line.items() if v is not None}
+    for key in (
+        "price_minor", "price_cents", "amount_minor", "amount_cents", "unit_price_cents",
+        "unit_price_minor", "paid_minor", "paid_cents", "meal_price_minor", "meal_price_cents",
+        "line_total_cents", "total_cents",
+    ):
+        if key in lowered:
+            val = lowered[key]
+            if isinstance(val, bool):
+                continue
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                continue
+    for key in ("price", "amount", "unit_price", "paid", "total", "line_total", "meal_price", "cost"):
+        if key in lowered:
+            val = _minor_amount(lowered[key])
+            if val is not None:
+                return val
+    nested = lowered.get("unit_price")
+    if isinstance(nested, dict):
+        return _line_price_cents(nested)
+    return None
+
+
+def _line_label(line: dict) -> str:
+    for key in ("name", "title", "item", "product", "meal", "sku", "id"):
+        value = _lookup(line, (key,))
+        if isinstance(value, (str, int, float)) and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _resolve_item_price(
+    order: Any, payload: Any, ticket: Any, text: str
+) -> tuple[Optional[int], Optional[str]]:
+    """Find the price of the affected meal/line from documented order data.
+
+    Returns ``(None, None)`` when the item price cannot be verified safely.
+    """
+    for source in (payload, ticket, order):
+        if not isinstance(source, dict):
+            continue
+        for key in (
+            "item_price_minor", "item_price_cents", "meal_price_minor", "meal_price_cents",
+            "missing_item_price_minor", "missing_item_price_cents", "price_paid_minor",
+        ):
+            value = _lookup(source, (key,))
+            if value is not None and not isinstance(value, bool):
+                try:
+                    return int(value), str(_lookup(source, ("item_name", "sku")) or "")
+                except (TypeError, ValueError):
+                    pass
+        for key in ("item_price", "meal_price", "missing_item_price", "price_paid", "unit_price"):
+            value = _lookup(source, (key,))
+            if value is not None:
+                minor = _minor_amount(value)
+                if minor is not None:
+                    return minor, str(_lookup(source, ("item_name", "sku")) or "")
+
+    lines_raw: Any = None
+    if isinstance(order, dict):
+        for key in ("lines", "items", "order_lines", "meals", "products", "contents"):
+            value = _lookup(order, (key,))
+            if isinstance(value, list) and value:
+                lines_raw = value
+                break
+            if isinstance(value, dict) and value:
+                lines_raw = list(value.values())
+                break
+    lines = [copy.deepcopy(item) for item in (lines_raw or []) if isinstance(item, dict)]
+    if not lines:
+        return None, None
+
+    wanted_names: list[str] = []
+    for source in (payload, ticket):
+        if not isinstance(source, dict):
+            continue
+        for key in ("missing_items", "missing_item", "item", "item_name", "sku", "meal", "product"):
+            value = _lookup(source, (key,))
+            if isinstance(value, str) and value.strip():
+                wanted_names.append(value.strip().lower())
+            elif isinstance(value, list):
+                wanted_names.extend(str(v).strip().lower() for v in value if str(v).strip())
+    wanted_names = [name for name in wanted_names if name]
+
+    low_text = str(text or "").lower()
+    issue_words = [w for w in ("missing", "spoiled", "spoilt", "damaged", "rotten", "mouldy") if re.search(r"\b" + w + r"\b", low_text)]
+
+    matched: list[dict] = []
+    # 1. Explicit line flags for the issue described.
+    flagged: list[dict] = []
+    for line in lines:
+        flag = str(
+            _lookup(line, ("issue", "problem", "status", "condition", "reason"), default="") or ""
+        ).lower()
+        is_flag = any(
+            bool(_lookup(line, (key,))) for key in ("missing", "spoiled", "damaged") if isinstance(_lookup(line, (key,)), bool)
+        )
+        if (issue_words and any(word in flag for word in issue_words)) or (
+            is_flag and (not issue_words or any(bool(_lookup(line, (w,))) for w in issue_words))
+        ):
+            flagged.append(line)
+    # 2. Lines named in payload or customer text.
+    named: list[dict] = []
+    for line in lines:
+        label = _line_label(line).lower()
+        if not label:
+            continue
+        if label in wanted_names or re.search(r"(?<![a-z0-9])" + re.escape(label) + r"(?![a-z0-9])", low_text):
+            named.append(line)
+    if flagged:
+        matched = flagged
+    elif named:
+        matched = named
+    elif len(lines) == 1:
+        matched = lines
+    else:
+        return None, None
+    seen_ids: set[int] = set()
+    unique: list[dict] = []
+    for line in matched:
+        if id(line) in seen_ids:
+            continue
+        seen_ids.add(id(line))
+        unique.append(line)
+    total = 0
+    labels: list[str] = []
+    for line in unique:
+        price = _line_price_cents(line)
+        if price is None or price <= 0:
+            return None, None
+        total += int(price)
+        label = _line_label(line)
+        if label:
+            labels.append(label)
+    if total <= 0:
+        return None, None
+    return total, ", ".join(labels) if labels else None
 
 
 def _detect_subscription_operation(text: str, payload: Any, order: Any) -> Optional[str]:
@@ -3900,6 +4719,72 @@ def handle_dynamic_approval_decided(desk, approval: dict, data: dict) -> dict:
             "approval_id": approval_id,
             "decision": "approved",
             "summary": result.get("summary") or f"Subscription review {approval_id} approved and applied.",
+        }
+
+    if context.get("action") == "address_change":
+        if decision == "rejected":
+            if ticket_id:
+                try:
+                    pantry._reply_and_status(
+                        app,
+                        run_id,
+                        ticket_id,
+                        "We're sorry, but this address change was not approved, so no changes were made.",
+                        f"address_review_rejected:{approval_id}",
+                        "solved",
+                        profile,
+                    )
+                except WorldToolError as exc:
+                    if _is_retryable(exc):
+                        return {
+                            "received": True,
+                            "handled": False,
+                            "retryable": True,
+                            "approval_id": approval_id,
+                            "summary": f"Address approval {approval_id} rejected but reply failed transiently; will retry.",
+                        }
+                    raise
+            store.update_approval(
+                approval_id, status="rejected", decision="rejected", processed_at=desk.now_func()
+            )
+            return {
+                "received": True,
+                "handled": True,
+                "approval_id": approval_id,
+                "decision": "rejected",
+                "summary": f"Address change approval {approval_id} rejected; no change made.",
+            }
+        try:
+            result = pantry._execute_address_update(
+                app=app,
+                run_id=run_id,
+                profile=profile,
+                order_id=str(order_id),
+                ticket_id=ticket_id,
+                clean=dict(context.get("address") or {}),
+                channel=context.get("channel")
+                or profile.office_channel
+                or profile.channel_for("address"),
+            )
+        except WorldToolError as exc:
+            if _is_retryable(exc):
+                return {
+                    "received": True,
+                    "handled": False,
+                    "retryable": True,
+                    "approval_id": approval_id,
+                    "summary": f"Address approval {approval_id} approved but update failed transiently.",
+                }
+            raise
+        store.update_approval(
+            approval_id, status="approved", decision="approved", processed_at=desk.now_func()
+        )
+        return {
+            "received": True,
+            "handled": True,
+            "approval_id": approval_id,
+            "decision": "approved",
+            "summary": result.get("summary") or f"Address change approval {approval_id} approved and applied.",
         }
 
     action_name = str(context.get("action") or "refund")

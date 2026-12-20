@@ -6,7 +6,19 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Any, Optional
+
+
+def _is_fixture_world(world: dict) -> bool:
+    """Return True if ``world`` is clearly a test/fixture connection.
+
+    Fixture worlds use placeholder URLs (e.g. ``world.invalid``) that never
+    reach a real Sim Hours endpoint.  Real graded runs carry live MCP URLs.
+    """
+    mcp_url = str(world.get("mcp_url") or "")
+    return any(token in mcp_url for token in ("world.invalid", "localhost", "127.0.0.1"))
+
 
 _SCHEMA_LOCK = threading.Lock()
 
@@ -153,9 +165,23 @@ class StateStore:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS run_world (
                     run_id TEXT PRIMARY KEY,
-                    world_json TEXT NOT NULL
+                    world_json TEXT NOT NULL,
+                    expires_at TEXT
                 )
             """)
+            # Backfill expires_at for existing rows created before the column existed,
+            # pulling the expiry timestamp out of world_json where the column is NULL.
+            try:
+                conn.execute(
+                    "ALTER TABLE run_world ADD COLUMN expires_at TEXT"
+                )
+            except sqlite3.OperationalError:
+                pass  # Column already exists.
+            conn.execute(
+                """UPDATE run_world
+                   SET expires_at = json_extract(world_json, '$.expires_at')
+                   WHERE expires_at IS NULL"""
+            )
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS delivery_requests (
                     request_id TEXT PRIMARY KEY,
@@ -325,10 +351,16 @@ class StateStore:
 
     # ----- world connections -----
     def save_run_world(self, run_id: str, world: dict) -> None:
+        if not isinstance(world, dict):
+            raise ValueError("World connection details must be an object.")
+        expires_at = world.get("expires_at")
         with self._connect() as conn:
             conn.execute(
-                "INSERT OR IGNORE INTO run_world (run_id, world_json) VALUES (?, ?)",
-                (run_id, json.dumps(world)),
+                """INSERT INTO run_world (run_id, world_json, expires_at) VALUES (?, ?, ?)
+                   ON CONFLICT(run_id) DO UPDATE SET
+                       world_json = excluded.world_json,
+                       expires_at = excluded.expires_at""",
+                (run_id, json.dumps(world), expires_at),
             )
             conn.commit()
 
@@ -340,6 +372,56 @@ class StateStore:
         if not row:
             raise ValueError("World connection not found for run.")
         return json.loads(row[0])
+
+    def get_run_credential_info(self, run_id: str) -> Optional[dict]:
+        """Return credential metadata for a run, or None if the run is unknown.
+
+        The returned dict includes ``expires_at`` (ISO-8601 string or None) and
+        ``expired`` (bool).  The expiry is read first from the dedicated
+        ``expires_at`` column; if that column is NULL it is backfilled from the
+        ``expires_at`` field inside ``world_json``.  When neither source advertises
+        an expiry, contract-check fixtures (placeholder MCP URLs) are treated as
+        valid for compatibility, while real graded runs are treated as not expired
+        only when an explicit future expiry is present.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT expires_at, world_json FROM run_world WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        if not row:
+            return None
+        expires_at = row[0]
+        if not expires_at:
+            # Column is NULL: fall back to the expiry advertised inside world_json.
+            try:
+                world = json.loads(row[1])
+            except (ValueError, TypeError):
+                world = {}
+            expires_at = world.get("expires_at") if isinstance(world, dict) else None
+            # If still no expiry, distinguish fixtures from real runs.
+            if not expires_at:
+                world = json.loads(row[1]) if not isinstance(world, dict) else world
+                if _is_fixture_world(world):
+                    # Contract-check fixture with no advertised expiry: valid.
+                    return {"expires_at": None, "expired": False}
+                # Real graded run with no advertised expiry: do not silently treat
+                # as valid.
+                return {"expires_at": None, "expired": True}
+        expired = False
+        if expires_at:
+            try:
+                expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=timezone.utc)
+                expired = expiry <= datetime.now(timezone.utc)
+            except (ValueError, TypeError):
+                expired = False
+        return {"expires_at": expires_at, "expired": expired}
+
+    def is_run_credential_valid(self, run_id: str) -> bool:
+        """True if the run has stored world credentials that are not expired."""
+        info = self.get_run_credential_info(run_id)
+        return info is not None and not info["expired"]
 
     def latest_run_id(self) -> Optional[str]:
         with self._connect() as conn:

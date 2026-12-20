@@ -326,5 +326,118 @@ def before_cutoff(now: datetime, cutoff: dict) -> bool:
     return now <= cutoff["cutoff_at"]
 
 
+def cutoff_for_delivery(
+    delivery: Any,
+    rules: list[dict],
+    *,
+    tz_name: Any = DEFAULT_TIMEZONE,
+) -> Optional[dict]:
+    """Compute a cutoff record for a delivery date from weekday rules.
+
+    Each rule maps a delivery weekday to the preceding cutoff weekday, hour
+    and minute in the profile timezone (for example Tuesday boxes close
+    Sunday 18:00).  Returns ``None`` when no rule matches the delivery date.
+    """
+    if not rules:
+        return None
+    tz = get_timezone(tz_name)
+    dt = parse_datetime(delivery, default_tz=tz_name)
+    if dt is None:
+        return None
+    delivery_day = dt.astimezone(tz).date()
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        try:
+            delivery_wd = int(rule.get("delivery_weekday"))
+            cutoff_wd = int(rule.get("cutoff_weekday"))
+            hour = int(rule.get("cutoff_hour", 0))
+            minute = int(rule.get("cutoff_minute", 0))
+        except (TypeError, ValueError):
+            continue
+        if delivery_wd != delivery_day.weekday():
+            continue
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            continue
+        days_back = (delivery_day.weekday() - cutoff_wd) % 7
+        if days_back == 0:
+            days_back = 7
+        cutoff_date = delivery_day - timedelta(days=days_back)
+        cutoff_dt = datetime.combine(cutoff_date, time(hour, minute), tzinfo=tz)
+        return {
+            "delivery_date": delivery_day.isoformat(),
+            "cutoff_at": cutoff_dt,
+            "timezone": str(tz_name),
+            "rule": rule,
+        }
+    return None
+
+
+def after_cutoff(now: datetime, cutoff: dict) -> bool:
+    """True only when ``now`` is strictly after the cutoff instant."""
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=_UTC)
+    return now > cutoff["cutoff_at"]
+
+
+def next_rule_cutoff(
+    rules: list[dict],
+    now: datetime,
+    *,
+    tz_name: Any = DEFAULT_TIMEZONE,
+) -> Optional[dict]:
+    """Compute the earliest upcoming cutoff from recurring weekday rules.
+
+    Used when the live ``kitchen_get_cutoffs`` tool does not list a date (or is
+    unavailable) but the discovered policy contains packing cutoff rules.
+    """
+    if not rules:
+        return None
+    tz = get_timezone(tz_name)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=tz)
+    local_now = now.astimezone(tz)
+    best: Optional[dict] = None
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        try:
+            delivery_wd = int(rule.get("delivery_weekday"))
+            cutoff_wd = int(rule.get("cutoff_weekday"))
+            hour = int(rule.get("cutoff_hour", 0))
+            minute = int(rule.get("cutoff_minute", 0))
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= delivery_wd <= 6 and 0 <= cutoff_wd <= 6 and 0 <= hour <= 23 and 0 <= minute <= 59):
+            continue
+        days_ahead = (cutoff_wd - local_now.weekday()) % 7
+        candidate_day = local_now.date() + timedelta(days=days_ahead)
+        cutoff_dt = datetime.combine(candidate_day, time(hour, minute), tzinfo=tz)
+        if cutoff_dt < local_now:
+            cutoff_day = candidate_day + timedelta(days=7)
+            cutoff_dt = datetime.combine(cutoff_day, time(hour, minute), tzinfo=tz)
+        delivery_days = (delivery_wd - cutoff_dt.weekday()) % 7
+        if delivery_days == 0:
+            delivery_days = 7
+        delivery_day = cutoff_dt.date() + timedelta(days=delivery_days)
+        record = {
+            "delivery_date": delivery_day.isoformat(),
+            "cutoff_at": cutoff_dt,
+            "timezone": str(tz_name),
+            "rule": rule,
+        }
+        if best is None or record["cutoff_at"] < best["cutoff_at"]:
+            best = record
+    return best
+
+
+def following_week_date(value: Any, *, tz_name: Any = DEFAULT_TIMEZONE) -> Optional[str]:
+    """Return the same weekday in the following week as an ISO date."""
+    dt = parse_datetime(value, default_tz=tz_name)
+    if dt is None:
+        return None
+    return (dt.astimezone(get_timezone(tz_name)).date() + timedelta(days=7)).isoformat()
+
+
 IMMEDIATE_CUTOFF = {"immediate": True}
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")

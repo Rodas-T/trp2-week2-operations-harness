@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.world_client import McpWorldClient, WorldToolError
+from src.world_client import McpWorldClient, WorldToolError, call_with_retry, is_retryable_error
 
 
 class McpWorldClientDiagnosticsTests(unittest.TestCase):
@@ -67,6 +67,35 @@ class McpWorldClientDiagnosticsTests(unittest.TestCase):
 
         self.assertIs(raised.exception, original)
         self.assertEqual(raised.exception.code, "forbidden")
+
+
+class CallWithRetryTests(unittest.TestCase):
+    def test_world_mcp_401_is_not_retryable(self):
+        exc = WorldToolError("unauthorized", "401", retryable=False)
+        self.assertFalse(is_retryable_error(exc))
+
+    def test_world_mcp_401_from_retryable_code_list_is_not_retried(self):
+        exc = WorldToolError("unauthorized", "401")
+        self.assertFalse(is_retryable_error(exc))
+
+    def test_call_with_retry_does_not_retry_401(self):
+        from src.world_client import call_with_retry
+
+        attempts = []
+
+        def on_attempt(attempt_number, error):
+            attempts.append((attempt_number, error))
+
+        class FailingClient:
+            def call_tool(self, name, arguments=None, timeout=None):
+                raise WorldToolError("unauthorized", "401", retryable=False)
+
+        with self.assertRaises(WorldToolError) as raised:
+            call_with_retry(FailingClient(), "view", {}, on_attempt=on_attempt, delays=(0, 0))
+
+        self.assertEqual(raised.exception.code, "401")
+        # Only one attempt: 401 is not retried.
+        self.assertEqual(len(attempts), 1)
 
 
 if __name__ == "__main__":

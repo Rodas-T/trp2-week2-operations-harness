@@ -136,11 +136,11 @@ class PantryWorkflowTests(unittest.TestCase):
             delivered_on="2026-12-17",
             delivered_at="2026-12-17T09:00:00+00:00",
         )
-        self.world.add_ticket("t-over", order_id="ord-over", text="My box was spoiled.")
+        self.world.add_ticket("t-over", order_id="ord-over", text="Box arrived damaged.")
         deferred = self.deliver("req-over", payload={"ticket_id": "t-over"})
         self.assertEqual(deferred["status"], "deferred")
         self.assertEqual(len(self.world.approval_requests), 1)
-        self.assertEqual(self.world.approval_requests[0]["channel"], "#accounts")
+        self.assertEqual(self.world.approval_requests[0]["channel"], "accounts")
         self.assertEqual(self.world.approval_requests[0]["amount"], 7501)
 
         # Duplicate pending delivery does not request another approval.
@@ -272,7 +272,7 @@ class PantryWorkflowTests(unittest.TestCase):
         self.assertTrue(res["handled"])
         self.assertEqual(self.world.tickets["t-s2"]["status"], "pending")
         self.assertIn("passed this request to a member of our team", self.world.replies[-1]["text"].lower())
-        self.assertEqual(self.world.posts[-1]["channel"], "#ops")
+        self.assertEqual(self.world.posts[-1]["channel"], "ops")
 
     # ------------------------------------------------------------------
     # Transient failures & partial-failure recovery
@@ -341,6 +341,10 @@ class PantryWorkflowTests(unittest.TestCase):
         # Simulate a process crash while order was in 'deploying' state.
         store = factory_harness._store()
         store.update_order("run-resume", "pantry-res", state="deploying", stage="deploying")
+        # Refresh credentials with a future expiry so the resumable order is not skipped.
+        fresh = dict(w_info)
+        fresh["expires_at"] = "2026-12-25T00:00:00+00:00"
+        store.save_run_world("run-resume", fresh)
         resumed = factory_harness.resume_pending_orders(
             client_factory=self.factory, run_id="run-resume", order_id="pantry-res"
         )
@@ -412,8 +416,9 @@ class PantryWorkflowTests(unittest.TestCase):
         out = self.deliver("req-split", payload={"ticket_id": "t-split"})
         self.assertEqual(out["status"], "handled")
         self.assertEqual(len(self.world.calls_of("orders_get")), 1)
-        self.assertEqual(len(self.world.credits), 1)
-        self.assertEqual(self.world.credits[0]["amount"], 2500)
+        self.assertEqual(len(self.world.credits), 0)
+        self.assertEqual(len(self.world.refunds), 1)
+        self.assertEqual(self.world.refunds[0]["amount"], 2500)
 
         # Safety/legal ticket WITHOUT order_id must escalate immediately to a person.
         self.world.add_ticket(
@@ -421,11 +426,14 @@ class PantryWorkflowTests(unittest.TestCase):
             order_id=None,
             text="I had severe food poisoning from your box and I'm calling my lawyer.",
         )
+        refunds_before = len(self.world.refunds)
+        credits_before = len(self.world.credits)
         safe_out = self.deliver("req-safe", payload={"ticket_id": "t-safe"})
         self.assertEqual(safe_out["status"], "handled")
         self.assertIn("Handed to a person", safe_out["summary"])
         self.assertEqual(self.world.tickets["t-safe"]["status"], "pending")
-        self.assertEqual(self.world.refunds, [])
+        self.assertEqual(len(self.world.refunds), refunds_before)
+        self.assertEqual(len(self.world.credits), credits_before)
 
     def test_spoiled_keywords_do_not_false_trigger_on_percent_off(self):
         self.build_desk()
@@ -464,7 +472,7 @@ class PantryWorkflowTests(unittest.TestCase):
         self.assertEqual(deferred["status"], "deferred")
         self.assertEqual(self.world.orders["ord-addr"]["address"]["line1"], "22 Grafton St")
         self.assertEqual(len(self.world.posts), 1)
-        self.assertEqual(self.world.posts[0]["channel"], "#office-orders")
+        self.assertEqual(self.world.posts[0]["channel"], "office-orders")
 
         # Recovery retry must send 'updated' reply (NOT 'already matches').
         recovered = self.deliver(
@@ -475,7 +483,7 @@ class PantryWorkflowTests(unittest.TestCase):
             },
         )
         self.assertEqual(recovered["status"], "handled")
-        self.assertIn("updated and confirmed in #office-orders", self.world.replies[-1]["text"])
+        self.assertIn("updated and confirmed in office-orders", self.world.replies[-1]["text"])
         self.assertEqual(self.world.tickets["t-addr"]["status"], "solved")
 
     def test_subscription_review_all_ops_and_partial_recovery(self):
@@ -489,7 +497,7 @@ class PantryWorkflowTests(unittest.TestCase):
         self.world.add_ticket("t-swap", order_id="ord-sub", text="Please swap to the veg-box.")
         swap_out = self.deliver("req-swap", payload={"ticket_id": "t-swap"})
         self.assertEqual(swap_out["status"], "deferred")
-        self.assertEqual(self.world.approval_requests[0]["channel"], "#ops")
+        self.assertEqual(self.world.approval_requests[0]["channel"], "ops")
         ap_swap = self.world.approval_requests[0]["approval_id"]
         self.sign_and_deliver_webhook(
             "wh-swap", self.world.approval_decided_event(ap_swap, "approved")
@@ -671,8 +679,8 @@ class PantryWorkflowTests(unittest.TestCase):
         self.assertEqual(good["version"], "1.1.0")
         profile = factory_harness._store().get_policy_profile("run-p1")
         self.assertEqual(profile["approval_limit_minor"], 4000)
-        self.assertEqual(profile["approval_channel"], "#finance")
-        self.assertEqual(profile["subscription_review_channel"], "#sub-ops")
+        self.assertEqual(profile["approval_channel"], "finance")
+        self.assertEqual(profile["subscription_review_channel"], "sub-ops")
         self.assertEqual(profile["signature"], "Larkspur Care Team")
 
     def test_cross_run_isolation_between_halden_and_two_pantry_runs(self):

@@ -1,4 +1,5 @@
-"""Factory contract v1 front-door logic for the Halden Trail refund desk.
+"""Factory contract v1 front-door logic for the Halden Trail and Larkspur Pantry
+relay harness.
 
 The relay process calls :func:`dispatch` for contract tools and
 :func:`process_webhook_item` for webhook items. Every side effect is persisted
@@ -74,7 +75,7 @@ def utc_now() -> str:
 def describe() -> dict:
     return {
         "contract_version": "1",
-        "name": "Halden Trail Refund Desk Relay Harness",
+        "name": "Halden Trail & Larkspur Pantry Relay Harness",
         "version": "1.0.0",
     }
 
@@ -138,18 +139,35 @@ def resume_pending_orders(
     for order in store.list_orders(
         states=("queued", "discovering", "building", "testing", "deploying", "processing", "failed")
     ):
-        if run_id is not None and order["run_id"] != str(run_id):
+        order_run_id = order["run_id"]
+        if run_id is not None and order_run_id != str(run_id):
             continue
         if order_id is not None and order["order_id"] != str(order_id):
             continue
+        # Never resume an order whose run has expired or missing credentials.
+        # One run's recovery must never corrupt or block another run's state.
+        if not store.is_run_credential_valid(order_run_id):
+            info = store.get_run_credential_info(order_run_id)
+            reason = (
+                "missing world credentials"
+                if info is None
+                else f"credentials expired at {info['expires_at']}"
+            )
+            logger.info(
+                "Skipping resumption of order %s/%s: %s",
+                order_run_id,
+                order["order_id"],
+                reason,
+            )
+            continue
         if not _is_resumable_order(order):
             continue
-        identity = (order["run_id"], order["order_id"])
+        identity = (order_run_id, order["order_id"])
         with _ACTIVE_LOCK:
             if identity in _ACTIVE_ORDERS:
                 continue
-        _start_order_worker(order["run_id"], order["order_id"], client_factory)
-        resumed.append({"run_id": order["run_id"], "order_id": order["order_id"]})
+        _start_order_worker(order_run_id, order["order_id"], client_factory)
+        resumed.append({"run_id": order_run_id, "order_id": order["order_id"]})
     return resumed
 
 
@@ -170,13 +188,17 @@ def submit_order(
         return {"accepted": False, "message": "Unsupported order kind."}
     if not isinstance(args.get("world"), dict) or not args["world"]:
         return {"accepted": False, "message": "World connection details are missing."}
+    world = args["world"]
+    mcp_url = str(world.get("mcp_url") or "").strip()
+    factory_token = str(world.get("factory_token") or "").strip()
+    if not mcp_url or not factory_token:
+        return {"accepted": False, "message": "World connection details are incomplete."}
     if kind == "change" and not args.get("product_id"):
         return {"accepted": False, "message": "Missing product_id for change order."}
 
     order_id = str(args["order_id"])
     run_id = str(args["run_id"])
     product_id = str(args.get("product_id") or order_id)
-    world = args["world"]
 
     store = _store()
     store.save_run_world(run_id, world)

@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+import random
 import time
 
 from mcp import ClientSession
@@ -15,6 +16,7 @@ from factory_harness import (
     save_reply,
     saved_reply,
 )
+from src.world_client import sanitize_text
 
 URL = os.environ.get("SIMHOURS_RELAY_URL", "https://simhours.10academy.org/api/mcp/relay")
 
@@ -39,6 +41,11 @@ METRICS = {
     "timed_out": 0,
     "ack_failed": 0,
 }
+
+# In-flight message IDs guarded by an asyncio.Event each.  Prevents concurrent
+# duplicate processing of the same Relay message when it is delivered more than
+# once before the first processing finishes.
+_IN_FLIGHT: dict[str, asyncio.Event] = {}
 
 
 def make_output(item):
@@ -129,13 +136,7 @@ async def handle(item, session, *, timeout: float = None):
             if succeeded:
                 save_reply(message_id, output)
 
-        reply = await session.call_tool(
-            "endpoint_reply",
-            {
-                "message_id": message_id,
-                "output": output,
-            },
-        )
+        reply = await _post_reply_with_retry(session, message_id, output)
         METRICS["completed"] += 1
 
         logger.info(
@@ -143,7 +144,7 @@ async def handle(item, session, *, timeout: float = None):
             kind,
             message_id,
             time.monotonic() - started,
-            reply.structuredContent,
+            reply.structuredContent if reply else "no reply",
         )
 
     except Exception:
@@ -151,11 +152,44 @@ async def handle(item, session, *, timeout: float = None):
         logger.exception("Failed to handle %s message %s", kind, message_id)
 
 
-async def _handle_and_release(item, session, semaphore):
+async def _handle_and_release(item, session, semaphore, event=None, message_id=None):
     try:
         await handle(item, session)
     finally:
         semaphore.release()
+        if event is not None and message_id is not None:
+            event.set()
+            _IN_FLIGHT.pop(message_id, None)
+
+
+async def _post_reply_with_retry(session, message_id: str, output: dict, max_retries: int = 3):
+    """Post a reply to the Relay endpoint with bounded retries.
+
+    Returns the session result on success, or None if all retries failed.
+    The reply output is durably saved before the first post attempt, so a
+    transient posting failure does not lose the result.
+    """
+    last_error = None
+    for attempt in range(max_retries):
+        try:
+            return await session.call_tool(
+                "endpoint_reply",
+                {
+                    "message_id": message_id,
+                    "output": output,
+                },
+            )
+        except Exception as exc:
+            last_error = exc
+            if attempt < max_retries - 1:
+                await asyncio.sleep(0.5 * (attempt + 1))
+    logger.error(
+        "Failed to post reply for message %s after %d attempts: %s",
+        message_id,
+        max_retries,
+        sanitize_text(str(last_error)) if last_error else "unknown error",
+    )
+    return None
 
 
 async def _reap(tasks):
@@ -177,7 +211,7 @@ async def main():
         print("Relay key is not set.")
         return
 
-    print("Halden Trail Factory harness starting...")
+    print("Halden Trail & Larkspur Pantry Relay Harness starting...")
 
     try:
         resumed = resume_pending_orders()
@@ -189,42 +223,99 @@ async def main():
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_ITEMS)
     tasks = set()
 
-    async with streamablehttp_client(
-        URL,
-        headers={"Authorization": f"Bearer {key}"},
-    ) as (read, write, _):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            print("Connected. Waiting for Sim Hours messages...")
+    # Reconnect with bounded exponential backoff and jitter so a transient
+    # Relay drop (HTTP 503, network blip) does not kill the worker
+    # permanently.  In-flight tasks survive a reconnect and are reaped on the
+    # next connection; idempotent reply storage prevents duplicate side effects.
+    backoff = 1.0
+    while True:
+        try:
+            async with streamablehttp_client(
+                URL,
+                headers={"Authorization": f"Bearer {key}"},
+            ) as (read, write, _):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    print("Connected. Waiting for Sim Hours messages...")
+                    backoff = 1.0
+                    while True:
+                        try:
+                            await _reap(tasks)
+                            result = await asyncio.wait_for(
+                                session.call_tool(
+                                    "endpoint_inbox_next",
+                                    {"wait_s": _POLL_WAIT_S},
+                                ),
+                                timeout=_POLL_WAIT_S + 10.0,
+                            )
 
-            while True:
-                try:
-                    await _reap(tasks)
-                    result = await session.call_tool(
-                        "endpoint_inbox_next",
-                        {"wait_s": _POLL_WAIT_S},
-                    )
+                            if result.isError or not result.content:
+                                # Treat 401 as a credential problem, not a transient
+                                # connection failure: do not keep hammering the Relay.
+                                error_text = ""
+                                try:
+                                    error_text = str(result.content[0].text) if result.content else ""
+                                except Exception:
+                                    pass
+                                if "401" in error_text or "unauthorized" in error_text.lower():
+                                    logger.error(
+                                        "Relay authentication failed (HTTP 401); check SIMHOURS_RELAY_KEY. Stopping poll loop."
+                                    )
+                                    raise RuntimeError("Relay authentication failed (HTTP 401)")
+                                continue
 
-                    if result.isError or not result.content:
-                        continue
+                            data = json.loads(result.content[0].text)
+                            item = data.get("item")
 
-                    data = json.loads(result.content[0].text)
-                    item = data.get("item")
+                            if item:
+                                message_id = item.get("message_id") if isinstance(item, dict) else None
+                                if message_id:
+                                    # Avoid concurrent duplicate processing of the same
+                                    # message.  If it is already in flight, wait for the
+                                    # first processor and reuse its result.
+                                    event = _IN_FLIGHT.get(message_id)
+                                    if event is not None:
+                                        await event.wait()
+                                        continue
+                                    event = asyncio.Event()
+                                    _IN_FLIGHT[message_id] = event
 
-                    if item:
-                        await semaphore.acquire()
-                        task = asyncio.create_task(
-                            _handle_and_release(item, session, semaphore)
-                        )
-                        tasks.add(task)
+                                await semaphore.acquire()
+                                task = asyncio.create_task(
+                                    _handle_and_release(
+                                        item, session, semaphore,
+                                        event if message_id else None,
+                                        message_id,
+                                    )
+                                )
+                                tasks.add(task)
 
-                except json.JSONDecodeError:
-                    logger.exception("Invalid Relay message")
-                except Exception:
-                    logger.exception("Relay polling error")
-                    await asyncio.sleep(1)
-                finally:
-                    await _reap(tasks)
+                        except asyncio.TimeoutError:
+                            logger.error("Relay inbox poll timed out; continuing.")
+                        except json.JSONDecodeError:
+                            logger.exception("Invalid Relay message")
+                        except Exception as exc:
+                            message = sanitize_text(str(exc))
+                            if "401" in message or "unauthorized" in message.lower():
+                                logger.error(
+                                    "Relay authentication failed (HTTP 401); check SIMHOURS_RELAY_KEY. Stopping poll loop."
+                                )
+                                break
+                            # Connection drops, 503, 500, etc.: break so the outer loop
+                            # reconnects with backoff.
+                            logger.exception("Relay polling error; reconnecting.")
+                            break
+                        finally:
+                            await _reap(tasks)
+        except Exception:
+            jitter = random.uniform(0, min(backoff, 5.0))
+            logger.exception(
+                "Relay connection lost; reconnecting in %.1fs (jitter %.1fs)",
+                backoff,
+                jitter,
+            )
+            await asyncio.sleep(backoff + jitter)
+            backoff = min(backoff * 2, 60.0)
 
 
 if __name__ == "__main__":

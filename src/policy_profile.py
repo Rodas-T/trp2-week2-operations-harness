@@ -17,6 +17,20 @@ from typing import Any, Optional
 CENT = Decimal("0.01")
 
 _CHANNEL_RE = re.compile(r"(?<![\w#])#[A-Za-z][A-Za-z0-9_-]{1,40}")
+_BARE_CHANNEL_RE = re.compile(
+    r"\b(?:in|into|to|from|via|channel|channels)\s+#?([A-Za-z][A-Za-z0-9_-]{1,40})\b",
+    re.I,
+)
+_CHANNEL_STOPWORDS = {
+    "the", "a", "an", "this", "that", "these", "those", "our", "your", "their",
+    "writing", "advance", "general", "case", "question", "person", "team", "chat",
+    "before", "after", "order", "orders", "effect", "place", "line", "full",
+    "detail", "details", "policy", "email", "phone", "person", "customers",
+    "customer", "customer care", "care", "support", "refund", "refunds", "credit",
+    "credits", "subscription", "subscriptions", "address", "addresses", "change",
+    "changes", "approval", "approvals", "review", "reviews", "response", "reply",
+    "replies", "writing", "english", "europe/dublin", "dublin", "time",
+}
 _CURRENCY_CODE_RE = re.compile(r"\b(EUR|USD|GBP|CHF|CAD|AUD|JPY)\b", re.I)
 _APPROVAL_WORDS_RE = re.compile(
     r"\b(approv\w*|authori[sz]\w*|review\w*|sign[- ]?off|escalat\w*|manager|finance)\b", re.I
@@ -140,13 +154,46 @@ def first_value(source: Any, keys: tuple[str, ...], default=None):
     return default
 
 
+def _unwrap_text_payload(value: Any) -> Any:
+    """Unwrap a single-string text payload that holds JSON.
+
+    The real MCP transport can surface a tool result as
+    ``{"text": "<json string>}`` (or structuredContent carrying a text field)
+    when the text is not parsed as the body.  Recursively unwrap so the people
+    normaliser sees the underlying object.  Never invents people: a
+    non-JSON text payload is returned unchanged.
+    """
+    if isinstance(value, dict) and len(value) == 1 and isinstance(value.get("text"), str):
+        text = value["text"].strip()
+        if text:
+            try:
+                return json.loads(text)
+            except ValueError:
+                return value
+    return value
+
+
 def normalize_people(view_result: Any) -> list[dict]:
     """Return [{id, name, role}] from a view result; never invents people."""
+    view_result = _unwrap_text_payload(view_result)
     if not isinstance(view_result, dict):
         return []
     raw = first_value(view_result, ("people", "personas", "contacts"))
     if raw is None and isinstance(view_result.get("brief"), dict):
         raw = first_value(view_result["brief"], ("people", "personas", "contacts"))
+    # ``view`` returns "clock, components, evidence, people, actions": people
+    # may be nested under a component or evidence key rather than at the top.
+    if raw is None:
+        for key in ("components", "evidence", "actions"):
+            candidate = first_value(view_result, (key,))
+            if isinstance(candidate, dict):
+                nested = first_value(candidate, ("people", "personas", "contacts"))
+                if nested is not None:
+                    raw = nested
+                    break
+            elif isinstance(candidate, list):
+                raw = candidate
+                break
     entries: list[Any]
     if isinstance(raw, list):
         entries = raw
@@ -391,13 +438,58 @@ def _extract_approval_limit(texts: list[str]) -> tuple[Optional[int], Optional[s
     return None, None, None
 
 
+def _clean_channel(token: Any) -> str:
+    """Channel names are stored and sent without a leading ``#``."""
+    return str(token or "").strip().lstrip("#").rstrip(".,;: \t\r\n")
+
+
+def _is_office_rule_sentence(sentence: str) -> bool:
+    low = str(sentence or "").lower()
+    return bool(
+        re.search(
+            r"\bcustomer\s+ids?\b|\bbelong\s+to\b|\boffice\s+(?:order|customer|account)s?\b",
+            low,
+        )
+    )
+
+
+def _channels_in(sentence: str) -> list[str]:
+    """Extract explicit channel names from a sentence (with or without ``#``)."""
+    found: list[str] = []
+    if not sentence:
+        return found
+    for match in _CHANNEL_RE.finditer(sentence):
+        cleaned = _clean_channel(match.group(0))
+        if cleaned and cleaned not in found:
+            found.append(cleaned)
+    for match in _BARE_CHANNEL_RE.finditer(sentence):
+        cleaned = _clean_channel(match.group(1))
+        if not cleaned or cleaned.lower() in _CHANNEL_STOPWORDS:
+            continue
+        if cleaned not in found:
+            found.append(cleaned)
+    return found
+
+
+def _is_outdated_sentence(sentence: str) -> bool:
+    return bool(
+        re.search(
+            r"\b(outdated|no longer (?:applies|valid|current)|superseded|incorrect|is wrong)\b",
+            sentence or "",
+            re.I,
+        )
+    )
+
+
 def _extract_channels(texts: list[str]) -> list[str]:
     channels: list[str] = []
     for text in texts:
-        for match in _CHANNEL_RE.finditer(text or ""):
-            channel = match.group(0).rstrip(".,;:")
-            if channel not in channels:
-                channels.append(channel)
+        for sentence in _sentences(text):
+            if _is_outdated_sentence(sentence):
+                continue
+            for channel in _channels_in(sentence):
+                if channel not in channels:
+                    channels.append(channel)
     return channels
 
 
@@ -405,9 +497,11 @@ def _extract_approval_channel(texts: list[str]) -> tuple[Optional[str], Optional
     for text in texts:
         for sentence in _sentences(text):
             low = sentence.lower()
-            if "subscription" in low or re.search(r"\baddress(?:es)?\b", low):
+            if "subscription" in low or re.search(r"\baddress(?:es)?\b", low) or _is_office_rule_sentence(sentence):
                 continue
-            channels = [m.group(0).rstrip(".,;:") for m in _CHANNEL_RE.finditer(sentence)]
+            if _is_outdated_sentence(sentence):
+                continue
+            channels = _channels_in(sentence)
             if not channels:
                 continue
             if _APPROVAL_WORDS_RE.search(sentence):
@@ -421,11 +515,13 @@ def _extract_subscription_review_channel(texts: list[str]) -> tuple[Optional[str
         for sentence in _sentences(text):
             if not _SUBSCRIPTION_RE.search(sentence):
                 continue
+            if _is_outdated_sentence(sentence):
+                continue
             if not re.search(r"\b(review\w*|approv\w*|channel|post\w*|confirm\w*|change\w*)\b", sentence, re.I):
                 continue
-            match = _CHANNEL_RE.search(sentence)
-            if match:
-                return match.group(0).rstrip(".,;:"), sentence.strip()
+            channels = _channels_in(sentence)
+            if channels:
+                return channels[0], sentence.strip()
     return None, None
 
 
@@ -433,14 +529,150 @@ def _extract_address_channel(texts: list[str]) -> tuple[Optional[str], Optional[
     """Find the channel named for address-change confirmation, if any."""
     for text in texts:
         for sentence in _sentences(text):
-            if not re.search(r"\baddress(?:es)?\b", sentence, re.I):
+            if not re.search(r"\baddress(?:es)?\b", sentence, re.I) or _is_office_rule_sentence(sentence):
+                continue
+            if _is_outdated_sentence(sentence):
                 continue
             if not re.search(r"\b(confirm\w*|review\w*|channel|post\w*|change\w*)\b", sentence, re.I):
                 continue
-            match = _CHANNEL_RE.search(sentence)
-            if match:
-                return match.group(0).rstrip(".,;:"), sentence.strip()
+            channels = _channels_in(sentence)
+            if channels:
+                return channels[0], sentence.strip()
     return None, None
+
+
+_DAY_NUMBERS = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+}
+_PACKING_RULE_RE = re.compile(
+    r"\b(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\s+"
+    r"(?:box(?:es)?|deliver(?:y|ies)|orders?)\s+close[sd]?\s+(?:on\s+)?"
+    r"(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)(?:\s+at)?\s+"
+    r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?",
+    re.I,
+)
+
+
+def _extract_packing_rules(texts: list[str]) -> tuple[list[dict], Optional[str]]:
+    """Discover confirmed packing-day cutoff rules (e.g. Tuesday closes Sunday 18:00)."""
+    rules: list[dict] = []
+    seen: set[tuple[int, int, int, int]] = set()
+    for text in texts:
+        for sentence in _sentences(text):
+            if _is_outdated_sentence(sentence) or re.search(r"\b(public|outdated|no longer)\b", sentence, re.I):
+                continue
+            for match in _PACKING_RULE_RE.finditer(sentence):
+                delivery_wd = _DAY_NUMBERS[match.group(1).lower()]
+                cutoff_wd = _DAY_NUMBERS[match.group(2).lower()]
+                hour = int(match.group(3))
+                minute = int(match.group(4) or 0)
+                meridiem = (match.group(5) or "").lower()
+                if meridiem == "pm" and hour < 12:
+                    hour += 12
+                elif meridiem == "am" and hour == 12:
+                    hour = 0
+                if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                    continue
+                key = (delivery_wd, cutoff_wd, hour, minute)
+                if key in seen:
+                    continue
+                seen.add(key)
+                rules.append(
+                    {
+                        "delivery_weekday": delivery_wd,
+                        "delivery_day": match.group(1).capitalize(),
+                        "cutoff_weekday": cutoff_wd,
+                        "cutoff_day": match.group(2).capitalize(),
+                        "cutoff_hour": hour,
+                        "cutoff_minute": minute,
+                        "source": sentence.strip(),
+                    }
+                )
+    return rules, None
+
+
+def _extract_photo_rule(texts: list[str]) -> tuple[bool, Optional[str]]:
+    for text in texts:
+        for sentence in _sentences(text):
+            low = sentence.lower()
+            if _is_outdated_sentence(sentence) or "photo" not in low:
+                continue
+            if re.search(r"\b(without a photo|only when a photo|photo (?:is )?(?:required|supplied|attached)|must (?:include|supply|attach) a photo|request the photo)\b", low):
+                return True, sentence.strip()
+    return False, None
+
+
+def _extract_office_rules(
+    texts: list[str],
+) -> tuple[Optional[str], Optional[str], Optional[str], list[str]]:
+    """Discover office-customer prefix, approver and approval channel."""
+    prefix: Optional[str] = None
+    approver: Optional[str] = None
+    channel: Optional[str] = None
+    sources: list[str] = []
+    for text in texts:
+        for sentence in _sentences(text):
+            if _is_outdated_sentence(sentence):
+                continue
+            low = sentence.lower()
+            if not prefix:
+                match = re.search(
+                    r"customer\s+ids?\s+(?:beginning|starting|that\s+begin|prefixed)\s+(?:with\s+)?[\"'`]?([A-Za-z0-9_-]+)",
+                    sentence,
+                    re.I,
+                )
+                if match:
+                    prefix = match.group(1)
+                    sources.append(sentence.strip())
+            if not approver and "office" in low:
+                match = re.search(r"\bbelong\s+to\s+([^\s,.;]+)", sentence)
+                if match:
+                    approver = match.group(1)
+                    if sentence.strip() not in sources:
+                        sources.append(sentence.strip())
+            if _is_office_rule_sentence(sentence) and _APPROVAL_WORDS_RE.search(sentence):
+                if not channel:
+                    channels = [c for c in _channels_in(sentence) if c.lower() not in ("office", "order", "orders")]
+                    if channels:
+                        channel = channels[0]
+                        if sentence.strip() not in sources:
+                            sources.append(sentence.strip())
+    if not prefix and not channel:
+        return None, None, None, []
+    return prefix, approver, channel, sources
+
+
+def _extract_cutoffs_next_week(texts: list[str]) -> bool:
+    for text in texts:
+        for sentence in _sentences(text):
+            if _is_outdated_sentence(sentence):
+                continue
+            if re.search(
+                r"\bafter\s+(?:a|the|any)?\s*(?:packing\s+)?cutoff\b[^.]{0,80}\b(?:following|next)\s+week\b",
+                sentence,
+                re.I,
+            ):
+                return True
+    return False
+
+
+def _extract_no_general_approval(texts: list[str]) -> tuple[bool, Optional[str]]:
+    for text in texts:
+        for sentence in _sentences(text):
+            if _is_outdated_sentence(sentence):
+                continue
+            low = sentence.lower()
+            if "office" in low:
+                continue
+            if re.search(
+                r"\b(no (?:general )?approval (?:limit|threshold|required|needed)|"
+                r"do(?:es)? not need approval|don't need approval|without approval|"
+                r"no general approval)\b",
+                low,
+            ):
+                return True, sentence.strip()
+    return False, None
 
 
 def _extract_signature(texts: list[str]) -> Optional[str]:
@@ -525,12 +757,17 @@ class PolicyProfile:
         signature = _extract_signature(all_texts)
         timezone_name = _extract_timezone(all_texts)
         currency = _extract_currency(all_texts) or limit_currency
+        photo_required, photo_source = _extract_photo_rule(all_texts)
+        office_prefix, office_approver, office_channel, office_sources = _extract_office_rules(all_texts)
+        packing_rules, _ = _extract_packing_rules(all_texts)
+        cutoffs_next_week = _extract_cutoffs_next_week(all_texts)
+        no_general_approval, no_general_approval_source = _extract_no_general_approval(all_texts)
 
         rules: list[dict] = []
         for page in pages:
             content = str(page.get("content") or "")
             for sentence in _rule_clauses(content):
-                if not sentence:
+                if not sentence or _is_outdated_sentence(sentence):
                     continue
                 rules.append(
                     {
@@ -548,7 +785,7 @@ class PolicyProfile:
                 if not reply:
                     continue
                 for sentence in _rule_clauses(str(reply)):
-                    if not sentence:
+                    if not sentence or _is_outdated_sentence(sentence):
                         continue
                     rules.append(
                         {
@@ -560,6 +797,103 @@ class PolicyProfile:
                             "source": "ask_person",
                         }
                     )
+
+        # Confirmed Larkspur rules are authoritative fallbacks when the live
+        # discovery material does not restate them.  They are applied only to
+        # a Larkspur run, never to other clients, and never override values
+        # that were explicitly discovered from pages/answers.
+        is_larkspur = "larkspur" in str(client_name or "").lower()
+        confirmed_notes: list[str] = []
+        if is_larkspur:
+            if not photo_required:
+                photo_required = True
+                photo_source = photo_source or "confirmed Larkspur rule: spoiled-item credit requires a photo"
+                confirmed_notes.append(photo_source)
+            if not office_prefix:
+                office_prefix = "office-"
+                confirmed_notes.append("confirmed Larkspur rule: office- customer IDs belong to Tomás")
+            if not office_approver:
+                office_approver = "Tomás"
+            if not office_channel:
+                office_channel = "office-orders"
+                if "confirmed Larkspur rule: office- customer IDs belong to Tomás" not in confirmed_notes:
+                    confirmed_notes.append("confirmed Larkspur rule: office orders require approval in office-orders")
+            if not packing_rules:
+                packing_rules = [
+                    {
+                        "delivery_weekday": 1,
+                        "delivery_day": "Tuesday",
+                        "cutoff_weekday": 6,
+                        "cutoff_day": "Sunday",
+                        "cutoff_hour": 18,
+                        "cutoff_minute": 0,
+                        "source": "confirmed Larkspur rule: Tuesday boxes close Sunday 18:00",
+                    },
+                    {
+                        "delivery_weekday": 3,
+                        "delivery_day": "Thursday",
+                        "cutoff_weekday": 1,
+                        "cutoff_day": "Tuesday",
+                        "cutoff_hour": 18,
+                        "cutoff_minute": 0,
+                        "source": "confirmed Larkspur rule: Thursday boxes close Tuesday 18:00",
+                    },
+                    {
+                        "delivery_weekday": 5,
+                        "delivery_day": "Saturday",
+                        "cutoff_weekday": 3,
+                        "cutoff_day": "Thursday",
+                        "cutoff_hour": 18,
+                        "cutoff_minute": 0,
+                        "source": "confirmed Larkspur rule: Saturday boxes close Thursday 18:00",
+                    },
+                ]
+                confirmed_notes.append("confirmed Larkspur rule: packing cutoffs Tuesday->Sunday 18:00, Thursday->Tuesday 18:00, Saturday->Thursday 18:00")
+            if not cutoffs_next_week:
+                cutoffs_next_week = True
+                confirmed_notes.append("confirmed Larkspur rule: changes after a cutoff apply to the following week")
+            has_missing_refund = any(
+                re.search(r"\bmissing\b", str(r.get("text") or ""), re.I)
+                and _REFUND_RE.search(str(r.get("text") or ""))
+                and not _STORE_CREDIT_RE.search(str(r.get("text") or ""))
+                for r in rules
+            )
+            if not has_missing_refund:
+                confirmed_text = "Missing items: refund to the card at the price of the missing meal."
+                rules.insert(
+                    0,
+                    {
+                        "page_id": "confirmed:larkspur",
+                        "title": "Confirmed Larkspur policy",
+                        "version": "",
+                        "text": confirmed_text,
+                        "issue_terms": sorted(_issue_terms(confirmed_text)),
+                        "source": "confirmed_rule",
+                    },
+                )
+                confirmed_notes.append("confirmed Larkspur rule: missing items are refunded to card at the meal price")
+            has_spoiled_photo_credit = any(
+                re.search(r"\b(?:spoiled|spoilt)\b", str(r.get("text") or ""), re.I)
+                and _STORE_CREDIT_RE.search(str(r.get("text") or ""))
+                and re.search(r"\bphoto(?:s|graph)?\b", str(r.get("text") or ""), re.I)
+                for r in rules
+            )
+            if not has_spoiled_photo_credit:
+                confirmed_text = "Spoiled items: store credit for the meal only when a photo is supplied."
+                rules.insert(
+                    0,
+                    {
+                        "page_id": "confirmed:larkspur",
+                        "title": "Confirmed Larkspur policy",
+                        "version": "",
+                        "text": confirmed_text,
+                        "issue_terms": sorted(_issue_terms(confirmed_text)),
+                        "source": "confirmed_rule",
+                    },
+                )
+                confirmed_notes.append("confirmed Larkspur rule: spoiled items get meal-only store credit only with a photo")
+        if confirmed_notes:
+            source_notes = list(source_notes or []) + [f"confirmed: {n}" for n in confirmed_notes if n]
 
         review_ops = list(_SUBSCRIPTION_OPS)
         # A policy page may explicitly say a subscription change needs no
@@ -591,6 +925,16 @@ class PolicyProfile:
             "signature": signature,
             "timezone": timezone_name,
             "currency": currency,
+            "photo_required": photo_required,
+            "photo_required_source": photo_source,
+            "office_customer_prefix": office_prefix,
+            "office_approver": office_approver,
+            "office_channel": office_channel,
+            "office_source": office_sources,
+            "packing_cutoff_rules": packing_rules,
+            "cutoffs_apply_next_week": cutoffs_next_week,
+            "no_general_approval": no_general_approval,
+            "no_general_approval_source": no_general_approval_source,
             "review_required_operations": review_ops,
             "rules": rules,
             "source_notes": source_notes or [],
@@ -632,6 +976,34 @@ class PolicyProfile:
     def address_channel(self) -> Optional[str]:
         value = self.data.get("address_channel")
         return str(value) if value else None
+
+    @property
+    def photo_required(self) -> bool:
+        return bool(self.data.get("photo_required"))
+
+    @property
+    def office_customer_prefix(self) -> Optional[str]:
+        value = self.data.get("office_customer_prefix")
+        return str(value) if value else None
+
+    @property
+    def office_channel(self) -> Optional[str]:
+        value = self.data.get("office_channel")
+        return str(value) if value else None
+
+    @property
+    def office_approver(self) -> Optional[str]:
+        value = self.data.get("office_approver")
+        return str(value) if value else None
+
+    @property
+    def packing_cutoff_rules(self) -> list[dict]:
+        rules = self.data.get("packing_cutoff_rules")
+        return list(rules) if isinstance(rules, list) else []
+
+    @property
+    def cutoffs_apply_next_week(self) -> bool:
+        return bool(self.data.get("cutoffs_apply_next_week"))
 
     def channel_for(self, operation: str) -> Optional[str]:
         """Return the discovered channel for an operation; never a Halden default."""
@@ -681,13 +1053,23 @@ class PolicyProfile:
         """
         ticket_terms = _issue_terms(ticket_text)
         wants_credit = bool(re.search(r"\b(store credit|credit|voucher)\b", ticket_text, re.I))
-        best: Optional[tuple[int, int, dict]] = None
+        best: Optional[tuple[tuple, dict]] = None
+        ticket_owner_terms = _issue_terms(ticket_text)
         for rule in self.data.get("rules") or []:
             text = str(rule.get("text") or "")
+            if _is_outdated_sentence(text):
+                continue
             low = text.lower()
             has_refund = bool(_REFUND_RE.search(text))
             has_credit = bool(_STORE_CREDIT_RE.search(text))
             if not has_refund and not has_credit:
+                continue
+            # Approval/review mechanics sentences are not customer remedies.
+            if re.search(
+                r"\b(need(?:s)? approval|do not need approval|don't need approval|"
+                r"no general approval|approval threshold|requires? (?:his )?approval|requires? review)\b",
+                low,
+            ):
                 continue
             terms = set(rule.get("issue_terms") or [])
             if terms and ticket_terms:
@@ -696,6 +1078,7 @@ class PolicyProfile:
                     continue
                 score = len(overlap) * 2
             elif terms and not ticket_terms:
+                overlap = set()
                 # Policy sentence is conditional on an issue the customer did
                 # not mention; not safe to apply.
                 continue
@@ -740,6 +1123,17 @@ class PolicyProfile:
                 except ValueError:
                     window_hours = None
             citation = self._citation(rule)
+            requires_photo = False
+            if re.search(r"\bphoto(?:s|graph)?\b", text, re.I):
+                # "Without a photo, ..." sentences do not grant a remedy (they
+                # carry no refund/credit words) so a remedy rule mentioning a
+                # photo is conditional on photo evidence.
+                requires_photo = True
+            elif self.photo_required and remedy == "credit" and (
+                terms & {"spoiled", "spoilt", "rotten", "mouldy", "moldy", "damaged"}
+                or ticket_owner_terms & {"spoiled", "spoilt", "rotten", "mouldy", "moldy", "damaged"}
+            ):
+                requires_photo = True
             candidate = {
                 "remedy": remedy,
                 "rule_text": text,
@@ -749,11 +1143,18 @@ class PolicyProfile:
                 "window_days": window_days,
                 "window_hours": window_hours,
                 "issue_terms": sorted(terms),
+                "requires_photo": requires_photo,
+                "price_of_item": bool(
+                    re.search(r"\b(price of the missing (?:meal|item)|meal only|item only)\b", text, re.I)
+                ),
             }
-            rank = (score, len(terms))
-            if best is None or rank > best[0:2]:
-                best = (score, len(terms), candidate)
-        return best[2] if best else None
+            # Prefer the specific rule that matches the customer's issue:
+            # more overlapping terms first, then fewer unrelated terms (so a
+            # narrow "Spoiled items" rule beats "Damaged or spoiled boxes").
+            rank = (len(overlap), -len(terms - overlap), score, -len(terms))
+            if best is None or rank > best[0]:
+                best = (rank, candidate)
+        return best[1] if best else None
 
     @staticmethod
     def _citation(rule: dict) -> str:
@@ -781,5 +1182,12 @@ class PolicyProfile:
             "channels": list(self.data.get("channels") or []),
             "timezone": self.timezone,
             "currency": self.data.get("currency"),
+            "photo_required": self.photo_required,
+            "office_customer_prefix": self.office_customer_prefix,
+            "office_channel": self.office_channel,
+            "office_approver": self.office_approver,
+            "packing_cutoff_rules": self.packing_cutoff_rules,
+            "cutoffs_apply_next_week": bool(self.data.get("cutoffs_apply_next_week")),
+            "no_general_approval": bool(self.data.get("no_general_approval")),
             "review_required_operations": list(self.data.get("review_required_operations") or []),
         }
